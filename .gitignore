@@ -13,3 +13,12 @@ __pycache__/
 .DS_Store
 Thumbs.db
 
+
+# MVP4 local relational data (never commit personal history)
+*.sqlite
+*.sqlite-*
+*.sqlite3
+*.sqlite3-*
+*.db
+*.db-*
+relational_data/
