@@ -36,3 +36,24 @@ SQLite was selected under the approved local-first design: no new service, trans
 Correction currently keeps old text as a superseded history revision; use only synthetic data until retention choices and erasure are implemented. Withdrawal, deletion, export, user-facing governance, expiry-aware response retrieval, memory-use recording, MVP3 orchestration, cross-session response adaptation, and UI remain next slices. No model call, voice capability, or public deployment is added. SQLite is not encrypted by default. Do not use real personal history in this prototype or interpret the history listing as active memory.
 
 No test establishes improvement of human agency, durable identity, subjective experience, or cross-medium portability.
+
+## Slice 2: memory governance and deterministic selection (31 December 2026)
+
+**Status:** Local governance API and eligibility selection implemented and tested. Dialogue orchestration and user interface are not implemented.
+
+### Implemented
+
+- `implementation/memory_governance.py`: relationship-bound management review, explicit confirmation, correction (including scope re-confirmation), withdrawal with an explicit retention choice, deletion and user-initiated JSON export.
+- `implementation/memory_store.py`: storage schema v2 adds content-free deletion tombstones. An existing v1 database migrates transactionally without changing its relational records. Withdrawal with retention removes active eligibility while preserving authorized history; without retention, it deletes the memory. Deletion removes all revisions, their confirmation/correction/withdrawal event family and content-bearing use traces atomically. A tombstone retains only the relationship and memory IDs to block stale confirmation. Correction can retain history or redact all previous text and delete previous use traces while preserving the minimal revision chain. Export returns a single consistent, versioned relationship-scoped snapshot of retained records/events/use traces, without tombstones. No export file is automatically written.
+- `implementation/memory_retrieval.py`: explicit relationship, project, typed category and bounded result count determine scope and relevance for candidate selection. Only latest active confirmed revisions that have not expired are eligible. Project candidates precede relationship candidates; ties are ordered by confirmation time and ID. The category set is empty by default (select nothing). Revalidation removes previously selected records that are no longer eligible or current, and never silently adds new ones.
+- `tests/test_memory_governance.py` and `tests/test_memory_retrieval.py`: 16 new tests covering authorization, retention choice, correction, withdrawal, deletion and stale replay, cross-relationship isolation, export, v1 migration, category/project/relationship filtering, revision/expiry, selection bounds and revalidation.
+
+### Tests and design boundaries
+
+Original 73 + Slice 1's 15 + Slice 2's 16 = **104 tests passed** in the previously recorded Streamlit 1.36.0 baseline environment, without a live API key. No MVP3 application or test code was changed; the previously recorded latest-Streamlit compatibility limitation remains.
+
+Deletion concerns application-managed live records; SQLite secure_delete is enabled, but this is not a certified forensic erase of backups, copied files, external exports, or previously transmitted data. Retained historical content is only authorized when the caller obtains that choice. The local API's boolean confirmation is a call contract, not proof of real user consent or authentication. The planned UI must enforce explicit previews and confirmation. The local database is still unencrypted and intended for synthetic data only.
+
+Candidate retrieval is not actual application: it does not resolve contradictions between multiple memories, infer relevance from free-text prompts, confirm the current purpose, or alter any MVP3 permission. Future dialogue integration must ask or omit when context is ambiguous, recheck authorization immediately before issuing a response and record actual application separately. Revalidation is a snapshot, not an atomic response-delivery guarantee; concurrent deployment requires an additional coordinated check. No trace is fabricated for a response that has not occurred.
+
+Next: a controller composing current MVP3 deliberation with authorized contextual framing, trace recording and the four-session matched experiment; then the independent Streamlit UI. No voice, public deployment, external model transmission, or empirical claim about agency or identity is added.
