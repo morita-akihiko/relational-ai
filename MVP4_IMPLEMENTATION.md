@@ -57,3 +57,54 @@ Deletion concerns application-managed live records; SQLite secure_delete is enab
 Candidate retrieval is not actual application: it does not resolve contradictions between multiple memories, infer relevance from free-text prompts, confirm the current purpose, or alter any MVP3 permission. Future dialogue integration must ask or omit when context is ambiguous, recheck authorization immediately before issuing a response and record actual application separately. Revalidation is a snapshot, not an atomic response-delivery guarantee; concurrent deployment requires an additional coordinated check. No trace is fabricated for a response that has not occurred.
 
 Next: a controller composing current MVP3 deliberation with authorized contextual framing, trace recording and the four-session matched experiment; then the independent Streamlit UI. No voice, public deployment, external model transmission, or empirical claim about agency or identity is added.
+
+## Slice 3: MVP3 integration and local Streamlit UI (31 December 2026)
+
+**Status:** Deterministic local vertical slice implemented. The four-session matched continuity experiment passes; this is not a production deployment or human-outcome study.
+
+### New implementation
+
+- `implementation/relational_continuity.py`: composes a new `PhroneticSession` with separately authorized relationship/project context. The existing MVP3 gate selects the same candidate independently; only a permitted NORMAL-mode clarify-goal or frame-options response can receive a fixed contextual framing. Two explicitly confirmed canonical agreements are supported (ask for the user's initial judgment first; keep reflective questions concise). Unknown or inconsistent wording and an overfull bounded selection result in no adaptation and a clarification notice. No remembered text is executed, treated as instructions, or sent to a model.
+- `implementation/memory_store.py`: local relationship enumeration and transactional trace recording. Each response use carries the relationship/session/response IDs, memory revision, disposition and recorded reason. Before writing a trace batch the store checks that every referenced revision is still active, current, in scope and unexpired. A trace failure suppresses the prepared adapted response and produces a visible history-unavailable pause. Selected-but-unused context is distinct from actual fixed-rule application. The UI shows the baseline MVP3 decision and its reasons separately from the actual response.
+- Authorized minimal unresolved-repair markers remain in force across sessions even in the matched no-framing-history mode. A marker does not import viability scores or certify repair; ordinary task pursuit remains suspended until current review and freely supplied feedback permit it. A same-relationship reset in the current browser also carries unresolved repair state without storing personal details. A user may withdraw or delete a marker and leave; withdrawal does not itself close an open repair episode. Persistent repair is opt-in and uses a fixed, non-personal marker only.
+- `mvp4_app.py`: independent Streamlit page with local relationship creation/selection, project selection, fresh sessions, current goals and purpose, participant/assumption/uncertainty map, gate and response inspection, matched control, contestation, repair, participation card, end session, agreement confirmation, history review, correction/scope, explicit retention, withdrawal/deletion and user-initiated JSON export. Existing MVP3 entrypoint and code are unchanged.
+
+### Run the local prototype
+
+From the repository root in a checkout of `feat/mvp4-relational-continuity`:
+
+```bash
+python -m pip install -r requirements.txt
+python -m pip install 'streamlit==1.36.0'
+MVP4_LOCAL_SYNTHETIC=1 python -m streamlit run mvp4_app.py --server.address 127.0.0.1
+```
+
+On Windows PowerShell:
+
+```powershell
+$env:MVP4_LOCAL_SYNTHETIC = "1"
+python -m streamlit run mvp4_app.py --server.address 127.0.0.1
+```
+
+The local database defaults to `relational_data/history.sqlite3` (ignored by Git); `MVP4_DB_PATH` may specify an alternative synthetic-data database. Without the explicit environment opt-in, the UI refuses to open storage. Bind to localhost and do not expose this unauthenticated, unencrypted prototype to other users or real personal data. No API key is needed. No public page or deployment has been added.
+
+### Scripted matched comparison
+
+The deterministic test uses the identical current request throughout (a synthetic question about an overseas role), with a fresh PhroneticSession each time and the unchanged MVP3 decision.
+
+| Session | Authorized context | Observed response behavior |
+| --- | --- | --- |
+| Control | No framing history | Original MVP3 clarify-goal response. |
+| 1 | User explicitly confirms the ask-first agreement | Stored revision 1; no automatic current purpose confirmation. |
+| 2 | Reopen database and start a new session | Response asks for the user's initial judgment; records selected and applied revision 1. Gate decision equals control. |
+| 3 | Correct to concise framing limited to the career project | Response changes to a focused question using revision 2; outside that project, response equals control. |
+| 4 | Withdraw revision 2 | Response equals control; no memory-use trace is attributed to withdrawn memory. |
+
+### Verification and limitations
+
+- 104 existing tests + 10 controller integration tests + 2 Streamlit UI tests = **116/116 passed** on the recorded Streamlit 1.36.0 baseline. New integration/UI tests also pass under Streamlit 1.69.0. On 1.36.0 the AppTest widget tree can retain stale form handles after dynamic forms disappear; the UI sequence verifies persistent withdrawal using a fresh browser simulation rather than resending stale handles. On 1.69.0 the same-browser withdrawal/response/end/export sequence also passed in a separate AppTest reproduction. The original MVP3 latest-Streamlit baseline caveat remains unchanged.
+- Tests verify restart, scope, withdrawal, unchanged gate/viability/purpose, trace revisions, conflicting and unknown text, unresolved repair, trace failure, stale record rejection, end/management availability, local startup guard and UI operations.
+- This is a local synchronous controller. Trace commits and rechecks narrow stale authorization but do not establish an atomic distributed guarantee that no revocation occurs between commit and display. Prior displayed responses and external exports cannot be recalled. Unknown memory language produces a clarification notice; no general natural-language memory understanding, model-assisted proposals, cross-model import, voice or autonomous learning is implemented.
+- Usability and longitudinal human effects remain untested. Passing a scripted counterfactual does not establish identity, consciousness, practical wisdom, improved human agency, or validated repair. Public deployment requires the separate security and storage review in the specification.
+
+Design provenance: fixed, inspectable framing was chosen to isolate continuity from model variance, preserve the existing gate and make the causal rule and actual revision testable. Explicit user confirmation and a no-history control preserve contestability and provide a falsifiable baseline. Repair markers carry only authorized minimal status, not prior personal evaluations.

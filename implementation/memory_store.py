@@ -14,7 +14,7 @@ from typing import Iterator
 
 from .relational_history import (
     EventType, MemoryCategory, MemoryProposal, MemoryRecord,
-    MemoryScope, MemoryStatus, RelationalEvent, Relationship, require_id, utc_now,
+    MemoryScope, MemoryStatus, MemoryUseRecord, RelationalEvent, Relationship, require_id, utc_now,
 )
 
 STORAGE_SCHEMA_VERSION = 2
@@ -399,3 +399,45 @@ class MemoryStore:
                     "SELECT * FROM memory_uses WHERE relationship_id=? ORDER BY created_at, use_id",
                     (relationship_id,))],
             }
+
+    def list_relationships(self) -> list[Relationship]:
+        """Local single-operator namespace selector, not authentication."""
+        with self._transaction() as db:
+            rows = db.execute("SELECT * FROM relationships ORDER BY created_at, relationship_id").fetchall()
+        return [Relationship(r["relationship_id"], _parse(r["created_at"]),
+                             r["constitution_version"], r["schema_version"]) for r in rows]
+
+    def record_response_uses(self, relationship_id: str, project_id: str | None,
+                             uses: tuple[MemoryUseRecord, ...]) -> None:
+        """Commit a response's trace only while every referenced revision is eligible.
+
+        The controller supplies truthful dispositions. This transaction validates
+        the current revision, scope and expiry, not the semantics of a response.
+        No raw prompt/response text is stored here.
+        """
+        require_id(relationship_id)
+        if project_id is not None:
+            require_id(project_id)
+        if not uses:
+            return
+        if len({(u.session_id, u.response_id) for u in uses}) != 1:
+            raise ValueError("A trace batch must describe one response.")
+        with self._transaction() as db:
+            now = utc_now()
+            for use in uses:
+                if use.relationship_id != relationship_id:
+                    raise ValueError("Trace belongs to another relationship.")
+                row = self._latest(db, relationship_id, use.memory_id)
+                if row is None or row["version"] != use.memory_version:
+                    raise StaleRevisionError("Trace memory revision changed.")
+                record = self._record(row)
+                p = record.proposal
+                if (record.status is not MemoryStatus.ACTIVE or record.source != "user_confirmed"
+                    or (p.expires_at is not None and p.expires_at <= now)
+                    or (p.scope is MemoryScope.PROJECT and p.scope_id != project_id)):
+                    raise StaleRevisionError("Trace memory is no longer eligible.")
+                db.execute("INSERT INTO memory_uses VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", (
+                    relationship_id, use.use_id, use.session_id, use.response_id,
+                    use.memory_id, use.memory_version, use.disposition.value,
+                    use.reason, _time(use.created_at),
+                ))
