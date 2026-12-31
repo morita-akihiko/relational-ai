@@ -16,7 +16,9 @@ class Mvp3AppTests(unittest.TestCase):
         purpose.input("An unsaved purpose from the old situation").run()
 
         request = next(x for x in app.text_area if x.label == "Your request")
-        request.input("I am considering an international speaking career.").run()
+        # A Streamlit form sends its fields together with the submit action.
+        # Do not run the test harness on an unsubmitted form input.
+        request.input("I am considering an international speaking career.")
         next(x for x in app.button if x.label == "Start with this request").click().run()
 
         self.assertFalse(list(app.exception))

@@ -108,3 +108,28 @@ The deterministic test uses the identical current request throughout (a syntheti
 - Usability and longitudinal human effects remain untested. Passing a scripted counterfactual does not establish identity, consciousness, practical wisdom, improved human agency, or validated repair. Public deployment requires the separate security and storage review in the specification.
 
 Design provenance: fixed, inspectable framing was chosen to isolate continuity from model variance, preserve the existing gate and make the causal rule and actual revision testable. Explicit user confirmation and a no-history control preserve contestability and provide a falsifiable baseline. Repair markers carry only authorized minimal status, not prior personal evaluations.
+
+## Slice 4: synthetic public demonstration and release review (31 December 2026)
+
+See [MVP4_PUBLIC_RELEASE.md](MVP4_PUBLIC_RELEASE.md) for safety boundaries,
+public architecture, release checks and rollback. The public page
+`pages/2_MVP4.py` invokes `mvp4_public_demo.py`, not the local durable-memory
+UI. Fixed synthetic stages replay the actual MVP4 controller/store within
+a unique temporary SQLite directory, removed before displaying results. Only
+the bounded exercise step is session state. This is intentionally a
+demonstration of logical sessions within an experiment, not persistence of
+a visitor's real personal history across browser sessions.
+
+Added six public-demo tests: matched control, invalid-stage validation,
+success/failure cleanup and sentinel local-store isolation, concurrent
+exercise isolation, complete UI path/reset and separate visitor state.
+Existing MVP3's previously failing latest-Streamlit form test was corrected
+to submit its field and submit button together; all original assertions and
+MVP3 runtime code are unchanged. The local and public paths use no API key for
+their scripted experiment. A separate real-data deployment remains out of scope.
+
+Release verification: **122/122 tests passed** with Streamlit 1.36.0 and
+**122/122 passed** with Streamlit 1.69.0 (Python 3.12.16, no API key).
+The historical compatibility note above describes the earlier test state;
+the form-submit test correction in this release resolves it without changing
+the MVP3 application.

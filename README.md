@@ -4,11 +4,36 @@ A conversation that discovers relational qualities and helps them continue growi
 
 ## Live Demo
 
+[Open the MVP4 relational continuity demo](https://relational-ai-human-pilot.streamlit.app/MVP4) — **synthetic data only**
+
 [Open the MVP3 deliberation demo](https://relational-ai-human-pilot.streamlit.app/MVP3)
 
 [Open the original Build Week conversation demo](https://relational-ai-human-pilot.streamlit.app/)
 
 The MVP3 experiment can also be run independently with `python -m streamlit run mvp3_app.py`.
+
+## MVP4 — accountable continuity across sessions
+
+[MVP4 specification](MVP4_SPEC.md) · [Implementation and verification record](MVP4_IMPLEMENTATION.md) · [Public release safety and deployment guide](MVP4_PUBLIC_RELEASE.md)
+
+The public MVP4 page is a fixed, interactive four-session exercise. It compares the
+same request against the original MVP3 response, then demonstrates confirmation,
+continuity, correction with project scope, and withdrawal. Each interaction
+replays the selected steps in an isolated, disposable SQLite database. No visitor
+can enter personal memory or supply a database path; no model API is called.
+Only the step counter lives in Streamlit session state. The exercise uses the
+actual MVP4 controller and store, but does not preserve a visitor's relationship
+history across visits.
+
+Run the public experiment locally:
+
+```bash
+python -m streamlit run mvp4_public_demo.py --server.address 127.0.0.1
+```
+
+For the separate local, synthetic-data-only research interface with durable
+history, see the opt-in localhost instructions in [MVP4_IMPLEMENTATION.md](MVP4_IMPLEMENTATION.md).
+Do not deploy that unauthenticated interface as a public page.
 
 ## MVP3 — inspectable practical deliberation
 

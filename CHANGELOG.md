@@ -252,3 +252,37 @@ work as it develops.
 *New entries are added above this line when Layer 1 or Layer 2 changes are made.*
 *The oldest entries are at the bottom. The newest are at the top.*
 *No entry may be deleted. Corrections are made by adding new entries that supersede.*
+
+
+## [MVP4 v0.1] 2026-12-31 — Public continuity experiment with a synthetic-data boundary
+
+**Layer affected:** 3, 4; no changes to the operative constitution or MVP3 gate.
+
+**What changed:** A dedicated public Streamlit page uses the same deterministic
+MVP4 controller and SQLite store to replay a bounded four-session, fixed-data
+comparison. Only a visitor-session step counter is retained; each run creates
+and cleans up a private temporary database. The local durable-memory interface
+is not registered as a public page. No external model or API key is used.
+
+**Why:** Demonstrate an inspectable form of continuity while protecting the
+user's control of relational history and avoiding the exposure of personal
+data in an unauthenticated shared environment. Show revision and withdrawal
+rather than maximizing remembered information.
+
+**Whose concern:** The author's request to release MVP4 after checking and
+addressing safety; user agency, separation of relationship records and a
+truthful evidence boundary for readers of the public demonstration.
+
+**Alternatives considered:** Deploying the local durable-memory UI would require
+authentication, authorization, encrypted storage, retention/backup policies and
+operational review. Sharing a single persistent public database or pretending
+that a public app session is a durable relationship was rejected. Per-run
+synthetic replay is deliberately narrower than the full local experiment.
+
+**Who decided:** Author-approved MVP4 design and publication request; release
+implementation and documented engineering verification.
+
+**Can be revised by:** The project maintainer after documenting a new scope and
+reviewing privacy, security and constitutional implications. A real-data
+deployment requires a separate explicit decision; no constitutional amendment
+is made here.
