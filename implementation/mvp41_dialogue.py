@@ -2,6 +2,7 @@
 
 import json
 import os
+from collections.abc import Callable
 from dataclasses import replace
 
 from openai import OpenAI, OpenAIError
@@ -19,7 +20,8 @@ ACTIONS = {
 
 
 def render_dialogue(request: str, result: ContinuityResult,
-                    history: list[tuple[str, ContinuityResult]]) -> ContinuityResult:
+                    history: list[tuple[str, ContinuityResult]], *,
+                    on_api_attempt: Callable[[], None] | None = None) -> ContinuityResult:
     """Generate wording only for an authorized, memory-free turn."""
     decision = result.decision
     if (decision is None or decision.mode is not Capability.NORMAL
@@ -46,6 +48,8 @@ def render_dialogue(request: str, result: ContinuityResult,
     }
     try:
         client = OpenAI(api_key=key, timeout=15, max_retries=0)
+        if on_api_attempt is not None:
+            on_api_attempt()
         response = client.responses.create(
             model=os.getenv("OPENAI_MODEL") or DEFAULT_MODEL,
             instructions=(
