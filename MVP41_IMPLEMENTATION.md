@@ -51,3 +51,17 @@ restart. Retained withdrawals remain ineligible.
 
 The earlier temporary browser store has no migration path. SQLite storage
 in this slice remains for synthetic data. It is not encrypted by the app.
+
+## Synthetic ChatGPT import preview
+
+The localhost screen includes two fixed, fictional excerpts and their proposed
+memories. Each form shows the source reference, exact memory, category, scope,
+and expiry policy. An item is saved only when its own confirmation checkbox and
+import button are submitted together. The SQLite transaction saves the approved
+memory and source reference through existing governance; it does not copy the
+excerpt. Repeating the same approval is idempotent. A withdrawn, deleted, or
+revised item cannot be overwritten or reactivated by replay. No real ChatGPT
+export, upload, or live account access is used.
+
+The UI test verifies preview, individual approval, provenance, deduplication,
+and rejection of replay after withdrawal. The full local suite passed 130 tests.
