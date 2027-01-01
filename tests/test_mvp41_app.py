@@ -111,18 +111,16 @@ class InteractiveContinuityAppTest(unittest.TestCase):
                 app = self.open_app()
                 displayed = [item.value for item in app.text]
                 self.assertIn(EXCERPTS[0].excerpt, displayed)
-                self.assertIn(EXCERPTS[1].excerpt, displayed)
 
-                def submit_first():
-                    next(b for b in app.button if b.label == "Import this memory").click().run()
+                def press(label):
+                    next(b for b in app.button if b.label == label).click().run()
 
-                submit_first()
                 store = app.session_state.mvp41_workspace
                 relationship_id = store.list_relationships()[0].relationship_id
+                press("Preview edited memory")
                 self.assertEqual(store.list_memory(relationship_id), [])
                 for _ in range(2):
-                    next(c for c in app.checkbox if c.label == "I approve this exact memory and scope").check()
-                    submit_first()
+                    press("Approve and import preview")
                 records = store.list_memory(relationship_id)
                 self.assertEqual([r.proposal.content for r in records], [EXCERPTS[0].memory])
                 self.assertEqual(records[0].proposal.source_session_id, EXCERPTS[0].reference)
@@ -132,7 +130,72 @@ class InteractiveContinuityAppTest(unittest.TestCase):
                 self.assertTrue(store.revoke(relationship_id, EXCERPTS[0].reference,
                                              expected_version=1, retain_history=False,
                                              source_session_id="synthetic-test"))
-                next(c for c in app.checkbox if c.label == "I approve this exact memory and scope").check()
-                submit_first()
+                press("Approve and import preview")
                 self.assertFalse(app.exception)
                 self.assertEqual(store.list_memory(relationship_id), [])
+
+    def test_local_file_import_saves_edited_project_and_expiry(self):
+        import io
+        import json
+        from datetime import datetime, timezone
+
+        from implementation.relational_continuity import ASK_FIRST
+
+        raw = json.dumps({
+            "format": "mvp41-synthetic-v1", "synthetic": True,
+            "items": [
+                {"reference": "fiction-01", "excerpt": "A fictional excerpt.",
+                 "memory": "A proposed fictional agreement.", "category": "shared_agreement"},
+                {"reference": "fiction-02", "excerpt": "Another fictional excerpt.",
+                 "memory": "An unapproved fictional agreement.", "category": "shared_agreement"},
+            ],
+        }).encode()
+        settings = {"MVP41_LOCAL_SYNTHETIC": "1", "MVP41_ENABLE_LLM": "0"}
+        with (patch.dict(os.environ, settings),
+              patch("streamlit.get_option", return_value="127.0.0.1"),
+              patch("streamlit.file_uploader", return_value=io.BytesIO(raw))):
+            app = self.open_app()
+            app.radio[0].set_value("Local synthetic JSON").run()
+            self.assertIn("A fictional excerpt.", [item.value for item in app.text])
+            next(w for w in app.text_area if w.label == "Memory text").set_value(ASK_FIRST)
+            next(w for w in app.selectbox if w.label == "Scope").set_value("project")
+            next(w for w in app.text_input if w.label.startswith("Project ID")).set_value("lighthouse")
+            next(w for w in app.text_input if w.label.startswith("Expiry date")).set_value("2099-01-01")
+            next(b for b in app.button if b.label == "Preview edited memory").click().run()
+            self.assertIn(f"Memory to approve: {ASK_FIRST}", [item.value for item in app.text])
+            self.assertIn("Scope: project · lighthouse", [item.value for item in app.text])
+            self.assertIn("Expires: 2099-01-01 00:00:00+00:00", [item.value for item in app.text])
+            store = app.session_state.mvp41_workspace
+            relationship = store.list_relationships()[0]
+            self.assertEqual(store.list_memory(relationship.relationship_id), [])
+            next(b for b in app.button if b.label == "Approve and import preview").click().run()
+
+            self.assertFalse(app.exception)
+            records = store.list_memory(relationship.relationship_id)
+            self.assertEqual(len(records), 1)
+            proposal = records[0].proposal
+            self.assertEqual(proposal.content, ASK_FIRST)
+            self.assertEqual(proposal.source_session_id, "synthetic-file:fiction-01")
+            self.assertEqual(proposal.scope_id, "lighthouse")
+            self.assertEqual(proposal.expires_at, datetime(2099, 1, 1, tzinfo=timezone.utc))
+
+            app.chat_input[0].set_value("An unrelated fictional choice.").run()
+            self.assertEqual(app.session_state.mvp41_turns[-1][1].uses, ())
+            next(b for b in app.button if b.label == "Start a new dialogue session").click().run()
+            next(w for w in app.text_input if w.label.startswith("Dialogue project")).set_value("lighthouse")
+            app.chat_input[0].set_value("A fictional lighthouse choice.").run()
+            self.assertIn("As agreed", app.session_state.mvp41_turns[-1][1].response)
+
+    def test_local_file_requires_synthetic_marker_and_unique_references(self):
+        import json
+
+        from mvp41_synthetic_import import parse_synthetic_file
+
+        item = {"reference": "fiction", "excerpt": "Fictional excerpt.",
+                "memory": "Fictional memory.", "category": "turning_point"}
+        payload = {"format": "mvp41-synthetic-v1", "synthetic": False, "items": [item]}
+        with self.assertRaises(ValueError):
+            parse_synthetic_file(json.dumps(payload).encode())
+        payload.update(synthetic=True, items=[item, item])
+        with self.assertRaises(ValueError):
+            parse_synthetic_file(json.dumps(payload).encode())
