@@ -7,6 +7,7 @@ from tempfile import TemporaryDirectory
 import streamlit as st
 
 from implementation.memory_store import MemoryStore
+from implementation.mvp41_dialogue import render_dialogue
 from implementation.relational_continuity import RelationalContinuity
 from implementation.relational_history import Relationship
 from mvp4_app import ERRORS, memory_panel
@@ -17,7 +18,10 @@ def main() -> None:
     if os.getenv("MVP41_LOCAL_SYNTHETIC") != "1" or st.get_option("server.address") != "127.0.0.1":
         st.error("Enable synthetic mode and bind the server to 127.0.0.1.")
         return
-    st.caption("Synthetic data only. Responses use the existing deterministic gate.")
+    st.caption("Synthetic data only. The participation gate governs each response.")
+    use_model = False
+    if os.getenv("MVP41_ENABLE_LLM") == "1":
+        use_model = st.checkbox("Send synthetic dialogue turns to the configured OpenAI model")
     state = st.session_state
     if "mvp41_workspace" not in state:
         directory = TemporaryDirectory(prefix="mvp41-")
@@ -86,6 +90,8 @@ def main() -> None:
         else:
             controller.session.correct_goal(request)
         result = controller.respond()
+        if use_model:
+            result = render_dialogue(request, result, state.mvp41_turns)
     except ERRORS:
         st.error("The turn could not be processed.")
         return
