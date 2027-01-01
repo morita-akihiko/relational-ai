@@ -98,6 +98,12 @@ def main() -> None:
             if st.button("I have room to disagree"):
                 controller.feedback("felt_heard")
 
+    project_id = None
+    if controller is None:
+        project_id = st.text_input("Dialogue project ID (optional)", max_chars=128).strip() or None
+    elif controller.context.project_id is not None:
+        st.caption(f"Dialogue project: {controller.context.project_id}")
+
     request = st.chat_input("Enter a synthetic turn", max_chars=1000,
                             disabled=controller is not None and controller.session.ended)
     if not request or not request.strip():
@@ -107,7 +113,7 @@ def main() -> None:
         if controller is None:
             previous = state.get("mvp41_previous")
             controller = RelationalContinuity(
-                store, SYNTHETIC_RELATIONSHIP_ID, request,
+                store, SYNTHETIC_RELATIONSHIP_ID, request, project_id=project_id,
                 carry_unresolved=previous is not None and previous.unresolved,
             )
             state.mvp41_controller = controller
