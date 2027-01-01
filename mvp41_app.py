@@ -19,10 +19,15 @@ def main() -> None:
         st.error("Enable synthetic mode and bind the server to 127.0.0.1.")
         return
     st.caption("Synthetic data only. The participation gate governs each response.")
+    state = st.session_state
     use_model = False
     if os.getenv("MVP41_ENABLE_LLM") == "1":
         use_model = st.checkbox("Send synthetic dialogue turns to the configured OpenAI model")
-    state = st.session_state
+        st.metric("API call attempts", state.get("mvp41_api_attempts", 0))
+
+    def count_api_attempt() -> None:
+        state.mvp41_api_attempts = state.get("mvp41_api_attempts", 0) + 1
+
     if "mvp41_workspace" not in state:
         directory = TemporaryDirectory(prefix="mvp41-")
         try:
@@ -91,7 +96,9 @@ def main() -> None:
             controller.session.correct_goal(request)
         result = controller.respond()
         if use_model:
-            result = render_dialogue(request, result, state.mvp41_turns)
+            result = render_dialogue(
+                request, result, state.mvp41_turns, on_api_attempt=count_api_attempt,
+            )
     except ERRORS:
         st.error("The turn could not be processed.")
         return
