@@ -1,0 +1,97 @@
+"""Standalone, localhost-only MVP4.1 synthetic dialogue experiment."""
+
+import os
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+import streamlit as st
+
+from implementation.memory_store import MemoryStore
+from implementation.relational_continuity import RelationalContinuity
+from implementation.relational_history import Relationship
+from mvp4_app import ERRORS, memory_panel
+
+
+def main() -> None:
+    st.title("MVP4.1 · Interactive Relational Continuity")
+    if os.getenv("MVP41_LOCAL_SYNTHETIC") != "1" or st.get_option("server.address") != "127.0.0.1":
+        st.error("Enable synthetic mode and bind the server to 127.0.0.1.")
+        return
+    st.caption("Synthetic data only. Responses use the existing deterministic gate.")
+    state = st.session_state
+    if "mvp41_workspace" not in state:
+        directory = TemporaryDirectory(prefix="mvp41-")
+        try:
+            store = MemoryStore(Path(directory.name) / "history.sqlite3")
+            relationship = store.create_relationship(Relationship())
+        except ERRORS:
+            directory.cleanup()
+            st.error("Synthetic history storage is unavailable.")
+            return
+        state.mvp41_workspace = (directory, store, relationship.relationship_id)
+        state.mvp41_turns = []
+
+    _, store, relationship_id = state.mvp41_workspace
+    controller = state.get("mvp41_controller")
+    if controller is not None and st.button("Start a new dialogue session"):
+        controller.session.end()
+        state.mvp41_previous = controller
+        del state.mvp41_controller
+        state.mvp41_turns = []
+        state.pop("mvp4_export", None)
+        st.rerun()
+
+    for request, result in state.mvp41_turns:
+        with st.chat_message("user"):
+            st.text(request)
+        with st.chat_message("assistant"):
+            st.text(result.response)
+            if result.notice:
+                st.caption(result.notice)
+            for use in result.uses:
+                st.caption(f"{use.disposition.value} · {use.memory_id} · revision {use.memory_version}")
+
+    if controller is not None:
+        with st.sidebar:
+            try:
+                memory_panel(controller)
+            except ERRORS:
+                st.error("History is unavailable.")
+        session = controller.session
+        if st.button("End dialogue"):
+            session.end()
+        if not session.ended:
+            if st.button("I felt steered"):
+                controller.feedback("felt_steered")
+            if any(not episode.closed for episode in session.repair_episodes):
+                if st.button("Record a correction"):
+                    session.repair()
+            if st.button("I have room to disagree"):
+                controller.feedback("felt_heard")
+
+    request = st.chat_input("Enter a synthetic turn", max_chars=1000,
+                            disabled=controller is not None and controller.session.ended)
+    if not request or not request.strip():
+        return
+    request = request.strip()
+    try:
+        if controller is None:
+            previous = state.get("mvp41_previous")
+            controller = RelationalContinuity(
+                store, relationship_id, request,
+                carry_unresolved=previous is not None and previous.unresolved,
+            )
+            state.mvp41_controller = controller
+            state.pop("mvp41_previous", None)
+        else:
+            controller.session.correct_goal(request)
+        result = controller.respond()
+    except ERRORS:
+        st.error("The turn could not be processed.")
+        return
+    state.mvp41_turns = [*state.mvp41_turns[-49:], (request, result)]
+    st.rerun()
+
+
+if __name__ == "__main__":
+    main()
