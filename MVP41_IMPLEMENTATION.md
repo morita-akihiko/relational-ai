@@ -65,3 +65,41 @@ export, upload, or live account access is used.
 
 The UI test verifies preview, individual approval, provenance, deduplication,
 and rejection of replay after withdrawal. The full local suite passed 130 tests.
+
+## Local synthetic JSON and editable preview
+
+The import screen offers the fixed examples and **Local synthetic JSON**.
+For a local file, select the source reference, edit the memory text, scope and
+optional expiry, then choose **Preview edited memory**. **Approve and import
+preview** saves the displayed version. To change that version before approving,
+edit the fields and generate the preview again. For project scope, enter the
+same project ID when starting a dialogue. An expiry date represents midnight
+UTC at the start of that date.
+
+Example UTF-8 file `synthetic-excerpts.json`:
+
+```json
+{
+  "format": "mvp41-synthetic-v1",
+  "synthetic": true,
+  "items": [
+    {
+      "reference": "lighthouse-01",
+      "excerpt": "Fictional user: Please ask for my initial judgment before discussing options.",
+      "memory": "Ask for my own initial judgment before exploring options.",
+      "category": "shared_agreement"
+    }
+  ]
+}
+```
+
+Files are limited to 64 KiB and 20 items. References must be unique in the file
+and stable across imports. File references have a separate namespace from the
+fixed examples. Supported categories are `shared_agreement`,
+`interaction_preference`, and `turning_point`. The file and raw excerpts stay
+in local application memory. The synthetic flag declares intent and does not
+verify that the text is fictional. Use only invented data.
+
+The full suite passed 132 tests. The file workflow test supplies a synthetic
+file through the upload widget boundary, checks edited content, project and
+expiry, and verifies response behavior both inside and outside the project.
