@@ -19,3 +19,22 @@ MVP3 session and carries unresolved repair within the browser session.
 This slice treats each input as the current request and uses deterministic MVP4
 responses. Model generation, durable history across application restarts,
 real-data authentication and storage, and ChatGPT import are pending.
+
+## Second synthetic slice — gated model wording
+
+Set `MVP41_ENABLE_LLM=1`, `OPENAI_API_KEY`, and optionally `OPENAI_MODEL`
+before launching the same localhost command. Then enable model sending in the
+UI. Use synthetic inputs. The default remains local deterministic wording.
+
+Only the gate-selected clarification or options framing may be rendered by
+the model. The model sees the current synthetic turn plus up to six recent
+eligible model exchanges. Local memory context and the local repair exchange
+are excluded. Generation uses a structured envelope and a local fallback on
+unavailable or invalid output. Structural validation cannot establish that
+every wording choice is free of steering. Repair, pause, exit, and governance
+remain in local code.
+
+128 tests passed on Streamlit 1.36.0 and OpenAI SDK 2.54.0. The new tests use
+synthetic inputs and a simulated Responses API, including the chat entry point,
+opt-in, context carryover, invalid action, and no generation during repair.
+Live API verification awaits a configured key in the user's local environment.
