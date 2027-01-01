@@ -38,3 +38,16 @@ remain in local code.
 synthetic inputs and a simulated Responses API, including the chat entry point,
 opt-in, context carryover, invalid action, and no generation during repair.
 Live API verification awaits a configured key in the user's local environment.
+
+## Durable synthetic memory
+
+The localhost app stores its synthetic relationship at
+`~/.relational-ai-mvp41-synthetic/history.sqlite3` (under the Windows user home
+folder on Windows). The existing synthetic-mode guard still applies.
+This dedicated SQLite database holds explicitly confirmed memory, its
+governance history, and memory-use traces. Chat turns and the API attempt
+counter live in browser-session state. The app opens the same database on
+restart. Retained withdrawals remain ineligible.
+
+The earlier temporary browser store has no migration path. SQLite storage
+in this slice remains for synthetic data. It is not encrypted by the app.
