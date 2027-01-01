@@ -102,3 +102,37 @@ class InteractiveContinuityAppTest(unittest.TestCase):
                 self.assertEqual(result.uses, ())
                 records = final.session_state.mvp41_controller.governance.review()
                 self.assertEqual([m.status.value for m in records], ["revoked"])
+
+    def test_synthetic_import_requires_item_approval_and_is_idempotent(self):
+        from mvp41_synthetic_import import EXCERPTS
+
+        with patch.dict(os.environ, {"MVP41_LOCAL_SYNTHETIC": "1", "MVP41_ENABLE_LLM": "0"}):
+            with patch("streamlit.get_option", return_value="127.0.0.1"):
+                app = self.open_app()
+                displayed = [item.value for item in app.text]
+                self.assertIn(EXCERPTS[0].excerpt, displayed)
+                self.assertIn(EXCERPTS[1].excerpt, displayed)
+
+                def submit_first():
+                    next(b for b in app.button if b.label == "Import this memory").click().run()
+
+                submit_first()
+                store = app.session_state.mvp41_workspace
+                relationship_id = store.list_relationships()[0].relationship_id
+                self.assertEqual(store.list_memory(relationship_id), [])
+                for _ in range(2):
+                    next(c for c in app.checkbox if c.label == "I approve this exact memory and scope").check()
+                    submit_first()
+                records = store.list_memory(relationship_id)
+                self.assertEqual([r.proposal.content for r in records], [EXCERPTS[0].memory])
+                self.assertEqual(records[0].proposal.source_session_id, EXCERPTS[0].reference)
+                self.assertEqual(len(store.list_events(relationship_id)), 1)
+                self.assertNotIn(EXCERPTS[0].excerpt, str(store.export_snapshot(relationship_id)))
+
+                self.assertTrue(store.revoke(relationship_id, EXCERPTS[0].reference,
+                                             expected_version=1, retain_history=False,
+                                             source_session_id="synthetic-test"))
+                next(c for c in app.checkbox if c.label == "I approve this exact memory and scope").check()
+                submit_first()
+                self.assertFalse(app.exception)
+                self.assertEqual(store.list_memory(relationship_id), [])
