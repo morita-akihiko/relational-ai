@@ -2,7 +2,7 @@
 
 import os
 from pathlib import Path
-from tempfile import TemporaryDirectory
+from sqlite3 import IntegrityError
 
 import streamlit as st
 
@@ -13,12 +13,29 @@ from implementation.relational_history import Relationship
 from mvp4_app import ERRORS, memory_panel
 
 
+SYNTHETIC_RELATIONSHIP_ID = "mvp41-local-synthetic"
+
+
+def open_synthetic_store() -> MemoryStore:
+    directory = Path.home() / ".relational-ai-mvp41-synthetic"
+    directory.mkdir(mode=0o700, exist_ok=True)
+    store = MemoryStore(directory / "history.sqlite3")
+    if store.get_relationship(SYNTHETIC_RELATIONSHIP_ID) is None:
+        try:
+            store.create_relationship(Relationship(relationship_id=SYNTHETIC_RELATIONSHIP_ID))
+        except IntegrityError:
+            # Another browser may have initialized the same workspace.
+            if store.get_relationship(SYNTHETIC_RELATIONSHIP_ID) is None:
+                raise
+    return store
+
+
 def main() -> None:
     st.title("MVP4.1 · Interactive Relational Continuity")
     if os.getenv("MVP41_LOCAL_SYNTHETIC") != "1" or st.get_option("server.address") != "127.0.0.1":
         st.error("Enable synthetic mode and bind the server to 127.0.0.1.")
         return
-    st.caption("Synthetic data only. The participation gate governs each response.")
+    st.caption("Synthetic data only. Confirmed memory persists on this PC.")
     state = st.session_state
     use_model = False
     if os.getenv("MVP41_ENABLE_LLM") == "1":
@@ -29,18 +46,14 @@ def main() -> None:
         state.mvp41_api_attempts = state.get("mvp41_api_attempts", 0) + 1
 
     if "mvp41_workspace" not in state:
-        directory = TemporaryDirectory(prefix="mvp41-")
         try:
-            store = MemoryStore(Path(directory.name) / "history.sqlite3")
-            relationship = store.create_relationship(Relationship())
+            state.mvp41_workspace = open_synthetic_store()
         except ERRORS:
-            directory.cleanup()
             st.error("Synthetic history storage is unavailable.")
             return
-        state.mvp41_workspace = (directory, store, relationship.relationship_id)
         state.mvp41_turns = []
 
-    _, store, relationship_id = state.mvp41_workspace
+    store = state.mvp41_workspace
     controller = state.get("mvp41_controller")
     if controller is not None and st.button("Start a new dialogue session"):
         controller.session.end()
@@ -87,7 +100,7 @@ def main() -> None:
         if controller is None:
             previous = state.get("mvp41_previous")
             controller = RelationalContinuity(
-                store, relationship_id, request,
+                store, SYNTHETIC_RELATIONSHIP_ID, request,
                 carry_unresolved=previous is not None and previous.unresolved,
             )
             state.mvp41_controller = controller
