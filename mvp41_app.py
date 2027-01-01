@@ -6,11 +6,13 @@ from sqlite3 import IntegrityError
 
 import streamlit as st
 
+from implementation.memory_governance import MemoryGovernance
 from implementation.memory_store import MemoryStore
 from implementation.mvp41_dialogue import render_dialogue
 from implementation.relational_continuity import RelationalContinuity
 from implementation.relational_history import Relationship
 from mvp4_app import ERRORS, memory_panel
+from mvp41_synthetic_import import review_synthetic_import
 
 
 SYNTHETIC_RELATIONSHIP_ID = "mvp41-local-synthetic"
@@ -54,6 +56,11 @@ def main() -> None:
         state.mvp41_turns = []
 
     store = state.mvp41_workspace
+    try:
+        review_synthetic_import(MemoryGovernance(store, SYNTHETIC_RELATIONSHIP_ID))
+    except ERRORS:
+        st.error("Synthetic history is unavailable.")
+        return
     controller = state.get("mvp41_controller")
     if controller is not None and st.button("Start a new dialogue session"):
         controller.session.end()
