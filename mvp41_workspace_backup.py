@@ -309,6 +309,20 @@ def update_workspace_bundle(blob: bytes, later_blob: bytes, relationship_id: str
     return _pack_workspace_bundle(members[0], later_blob)
 
 
+def refresh_workspace_bundle(blob: bytes, store: EncryptedMemoryStore, relationship_id: str, *,
+                             backup_passphrase: str, bundled_passphrase: str) -> bytes:
+    """Issue a new checkpoint and preserve the selected ZIP's encrypted backup."""
+    members = _read_workspace_bundle_members(blob)
+    backup, current = _unlock_workspace_bundle_members(
+        members, backup_passphrase, bundled_passphrase, relationship_id,
+    )
+    with store._transaction() as db:
+        later = _issue_withdrawal_checkpoint(db, relationship_id, bundled_passphrase,
+                                             backup, initial=current)
+        refreshed = _pack_workspace_bundle(members[0], later)
+    return refreshed
+
+
 def _check_bundle_update(initial: WithdrawalCheckpoint, later: WithdrawalCheckpoint) -> None:
     if (later.version <= initial.version or later.issued_at < initial.issued_at
             or not initial.memory_ids <= later.memory_ids):
@@ -426,45 +440,61 @@ def _is_workspace_zip(upload) -> bool:
     return getattr(upload, "name", "").lower().endswith(".zip") or upload.getvalue().startswith(b"PK")
 
 
-def _render_workspace_bundle_update(relationship_id: str) -> None:
+def _render_workspace_bundle_update(store: EncryptedMemoryStore, relationship_id: str) -> None:
     state = st.session_state
     with st.expander("Update the withdrawal file inside a backup ZIP"):
+        method = st.radio("Withdrawal update source", ("Current workspace", "Existing withdrawal file"))
+        from_workspace = method == "Current workspace"
         original = st.file_uploader("ZIP to update", type=["zip"], key="mvp41_bundle_update_original")
-        replacement = st.file_uploader("Newer withdrawal file", type=["mvp41withdrawals"],
-                                       key="mvp41_bundle_update_replacement")
+        replacement = None
+        if not from_workspace:
+            replacement = st.file_uploader("Newer withdrawal file", type=["mvp41withdrawals"],
+                                           key="mvp41_bundle_update_replacement")
         original_blob = original.getvalue() if original is not None else None
         replacement_blob = replacement.getvalue() if replacement is not None else None
+        inputs = (method, original_blob, replacement_blob)
         previous = state.get("mvp41_updated_bundle")
-        if previous is not None and previous[:2] != (original_blob, replacement_blob):
+        if previous is not None and previous[0] != inputs:
             state.pop("mvp41_updated_bundle", None)
         with st.form("mvp41_update_bundle", clear_on_submit=True):
             backup_secret = st.text_input("Backup passphrase for ZIP update", type="password")
             current_secret = st.text_input("Current bundled withdrawal passphrase", type="password")
-            later_secret = st.text_input("Newer withdrawal file passphrase", type="password")
+            if from_workspace:
+                st.caption("The refreshed ZIP uses the same two passphrases.")
+            else:
+                later_secret = st.text_input("Newer withdrawal file passphrase", type="password")
             prepare = st.form_submit_button("Prepare updated ZIP")
         if prepare:
             state.pop("mvp41_updated_bundle", None)
             try:
-                if original_blob is None or replacement_blob is None:
-                    raise ValueError("Select the ZIP and its newer withdrawal file.")
-                updated = update_workspace_bundle(
-                    original_blob, replacement_blob, relationship_id, backup_passphrase=backup_secret,
-                    bundled_passphrase=current_secret, later_passphrase=later_secret,
-                )
+                if original_blob is None:
+                    raise ValueError("Select the ZIP to update.")
+                if from_workspace:
+                    updated = refresh_workspace_bundle(
+                        original_blob, store, relationship_id, backup_passphrase=backup_secret,
+                        bundled_passphrase=current_secret,
+                    )
+                else:
+                    if replacement_blob is None:
+                        raise ValueError("Select the newer withdrawal file.")
+                    updated = update_workspace_bundle(
+                        original_blob, replacement_blob, relationship_id, backup_passphrase=backup_secret,
+                        bundled_passphrase=current_secret, later_passphrase=later_secret,
+                    )
             except ValueError as exc:
                 st.error(f"ZIP update blocked: {exc}")
             except ERRORS:
                 st.error("Could not update the ZIP.")
             else:
-                state.mvp41_updated_bundle = (original_blob, replacement_blob, updated)
+                state.mvp41_updated_bundle = (inputs, updated)
                 st.success("Updated ZIP prepared. The encrypted backup was copied unchanged.")
         if "mvp41_updated_bundle" in state:
-            st.download_button("Download updated ZIP", state.mvp41_updated_bundle[2],
+            st.download_button("Download updated ZIP", state.mvp41_updated_bundle[1],
                                "synthetic-workspace-updated.zip", mime="application/zip")
 
 
 def render_workspace_backup(store: EncryptedMemoryStore, relationship_id: str) -> None:
-    _render_workspace_bundle_update(relationship_id)
+    _render_workspace_bundle_update(store, relationship_id)
     state = st.session_state
     with st.expander("Back up and restore synthetic workspace"):
         with st.form("mvp41_prepare_backup", clear_on_submit=True):
