@@ -25,7 +25,7 @@ def _changed(controller: RelationalContinuity) -> None:
     st.rerun()
 
 
-def memory_panel(controller: RelationalContinuity) -> None:
+def memory_panel(controller: RelationalContinuity, *, allow_plaintext_export: bool = True) -> None:
     gov, session = controller.governance, controller.session
     st.subheader("Memory governance")
     st.caption("Only explicitly saved synthetic agreements persist. Current requests, feedback and draft text are not stored by default.")
@@ -125,6 +125,8 @@ def memory_panel(controller: RelationalContinuity) -> None:
     with st.expander("Inspect retained relational events"):
         st.json([{"event_id": e.event_id, "type": e.event_type.value, "session": e.source_session_id}
                  for e in gov.history()])
+    if not allow_plaintext_export:
+        return
     if st.button("Prepare history export"):
         st.session_state["mvp4_export"] = (gov.relationship_id, gov.export_json(requested_by_user=True))
     export = st.session_state.get("mvp4_export")
