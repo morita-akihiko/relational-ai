@@ -15,7 +15,7 @@ from mvp41_workspace_backup import (
     BACKUP_FILENAME, WITHDRAWALS_FILENAME, apply_backup_withdrawals,
     create_withdrawal_checkpoint, create_workspace_backup, create_workspace_backup_bundle,
     restore_workspace_backup, unlock_withdrawal_checkpoint, unlock_workspace_backup, unlock_workspace_bundle,
-    update_workspace_bundle,
+    preview_workspace_bundle_update, refresh_workspace_bundle, update_workspace_bundle,
 )
 
 
@@ -515,13 +515,13 @@ class SyntheticWorkspaceBackupTest(unittest.TestCase):
             next(w for w in app.radio if w.label == "Withdrawal update source").set_value(
                 "Existing withdrawal file").run()
 
-            def prepare(replacement, secret):
+            def prepare(replacement, secret, action="Preview ZIP update"):
                 uploads["mvp41_bundle_update_replacement"] = replacement
                 app.run()
                 enter("Backup passphrase for ZIP update", backup_secret)
                 enter("Current bundled withdrawal passphrase", current_secret)
                 enter("Newer withdrawal file passphrase", secret)
-                press("Prepare updated ZIP")
+                press(action)
 
             prepare(incompatible, later_secret)
             self.assertTrue(any("different backup ID" in error.value for error in app.error))
@@ -530,6 +530,8 @@ class SyntheticWorkspaceBackupTest(unittest.TestCase):
             self.assertTrue(any("later withdrawal version" in error.value for error in app.error))
             self.assertNotIn("mvp41_updated_bundle", app.session_state)
             prepare(later, later_secret)
+            self.assertNotIn("mvp41_updated_bundle", app.session_state)
+            prepare(later, later_secret, "Approve and prepare updated ZIP")
             self.assertFalse(app.exception)
             self.assertTrue(any("Updated ZIP prepared" in ok.value for ok in app.success))
             updated = app.session_state.mvp41_updated_bundle[1]
@@ -591,12 +593,12 @@ class SyntheticWorkspaceBackupTest(unittest.TestCase):
             enter("Storage passphrase", "synthetic storage secret")
             press("Unlock synthetic memory")
 
-            def refresh(candidate):
+            def refresh(candidate, action="Preview ZIP update"):
                 uploads["mvp41_bundle_update_original"] = candidate
                 app.run()
                 enter("Backup passphrase for ZIP update", backup_secret)
                 enter("Current bundled withdrawal passphrase", withdrawal_secret)
-                press("Prepare updated ZIP")
+                press(action)
 
             initial_store = path.read_bytes()
             modified = original_withdrawals[:-1] + bytes([original_withdrawals[-1] ^ 1])
@@ -607,6 +609,11 @@ class SyntheticWorkspaceBackupTest(unittest.TestCase):
                 self.assertEqual(path.read_bytes(), initial_store)
 
             refresh(bundle)
+            self.assertNotIn("mvp41_updated_bundle", app.session_state)
+            self.assertEqual(path.read_bytes(), initial_store)
+            self.assertIn(f"Backup ID: {backup.backup_id}", [item.value for item in app.text])
+            self.assertTrue(any(item.value == self.deleted.memory_id for item in app.code))
+            refresh(bundle, "Approve and prepare updated ZIP")
             self.assertFalse(app.exception)
             self.assertTrue(any("Updated ZIP prepared" in ok.value for ok in app.success))
             updated = app.session_state.mvp41_updated_bundle[1]
@@ -623,3 +630,22 @@ class SyntheticWorkspaceBackupTest(unittest.TestCase):
         restore_workspace_backup(restored_backup, target, self.relationship, checkpoint=latest)
         self.assertEqual({r.proposal for r in target.list_memory(self.relationship)},
                          {self.active, self.revoked})
+
+    def test_no_change_or_changed_preview_does_not_issue_a_version(self):
+        secret = "synthetic secret"
+        bundle = create_workspace_backup_bundle(self.source, self.relationship, secret, secret)
+        options = {"backup_passphrase": secret, "bundled_passphrase": secret}
+        baseline = self.source.path.read_bytes()
+        preview = preview_workspace_bundle_update(bundle, self.source, self.relationship, **options)
+        self.assertEqual(preview.added_ids, frozenset())
+        self.assertEqual(self.source.path.read_bytes(), baseline)
+        with self.assertRaisesRegex(ValueError, "No new withdrawal"):
+            refresh_workspace_bundle(bundle, self.source, self.relationship, reviewed=preview, **options)
+        self.assertEqual(self.source.path.read_bytes(), baseline)
+        self.source.delete(self.relationship, self.deleted.memory_id, expected_version=1)
+        preview = preview_workspace_bundle_update(bundle, self.source, self.relationship, **options)
+        self.source.delete(self.relationship, self.revoked.memory_id, expected_version=1)
+        baseline = self.source.path.read_bytes()
+        with self.assertRaisesRegex(ValueError, "Preview and approve"):
+            refresh_workspace_bundle(bundle, self.source, self.relationship, reviewed=preview, **options)
+        self.assertEqual(self.source.path.read_bytes(), baseline)
