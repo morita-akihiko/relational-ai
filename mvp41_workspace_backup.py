@@ -243,21 +243,25 @@ def create_workspace_backup(store: EncryptedMemoryStore, passphrase: str) -> byt
     return encrypted
 
 
-def create_workspace_backup_bundle(store: EncryptedMemoryStore, relationship_id: str,
-                                   backup_passphrase: str, withdrawal_passphrase: str) -> bytes:
-    """Package two independently encrypted files from the same transaction."""
+def _pack_workspace_bundle(backup: bytes, withdrawals: bytes) -> bytes:
     output = BytesIO()
-    with store._transaction() as db:
-        encrypted_backup, backup = _prepare_workspace_backup(db, backup_passphrase)
-        withdrawals = _issue_withdrawal_checkpoint(db, relationship_id, withdrawal_passphrase, backup)
-        with ZipFile(output, "w") as archive:
-            archive.writestr(BACKUP_FILENAME, encrypted_backup)
-            archive.writestr(WITHDRAWALS_FILENAME, withdrawals)
+    with ZipFile(output, "w") as archive:
+        archive.writestr(BACKUP_FILENAME, backup)
+        archive.writestr(WITHDRAWALS_FILENAME, withdrawals)
     return output.getvalue()
 
 
-def unlock_workspace_bundle(blob: bytes, backup_passphrase: str, withdrawal_passphrase: str,
-                            relationship_id: str) -> tuple[WorkspaceBackup, WithdrawalCheckpoint]:
+def create_workspace_backup_bundle(store: EncryptedMemoryStore, relationship_id: str,
+                                   backup_passphrase: str, withdrawal_passphrase: str) -> bytes:
+    """Package two independently encrypted files from the same transaction."""
+    with store._transaction() as db:
+        encrypted_backup, backup = _prepare_workspace_backup(db, backup_passphrase)
+        withdrawals = _issue_withdrawal_checkpoint(db, relationship_id, withdrawal_passphrase, backup)
+        bundle = _pack_workspace_bundle(encrypted_backup, withdrawals)
+    return bundle
+
+
+def _read_workspace_bundle_members(blob: bytes) -> tuple[bytes, bytes]:
     member_limit = HEADER_BYTES + MAX_PAYLOAD_BYTES + TAG_BYTES
     if len(blob) > 2 * member_limit + 4096:
         raise ValueError("Backup ZIP exceeds the size limit.")
@@ -271,14 +275,38 @@ def unlock_workspace_bundle(blob: bytes, backup_passphrase: str, withdrawal_pass
                    or entry.file_size > member_limit or entry.compress_size != entry.file_size
                    for entry in members):
                 raise ValueError("Invalid backup ZIP member.")
-            backup = unlock_workspace_backup(archive.read(BACKUP_FILENAME), backup_passphrase)
-            checkpoint = unlock_withdrawal_checkpoint(archive.read(WITHDRAWALS_FILENAME), withdrawal_passphrase)
+            return archive.read(BACKUP_FILENAME), archive.read(WITHDRAWALS_FILENAME)
     except (BadZipFile, EOFError, RuntimeError) as exc:
         raise ValueError("Invalid backup ZIP.") from exc
+def _unlock_workspace_bundle_members(members, backup_passphrase, withdrawal_passphrase, relationship_id):
+    backup = unlock_workspace_backup(members[0], backup_passphrase)
+    checkpoint = unlock_withdrawal_checkpoint(members[1], withdrawal_passphrase)
     with _read_backup(backup, relationship_id) as (source, relationship):
         _check_checkpoint(source, relationship, checkpoint, backup)
         _compare_version(source, checkpoint)
     return backup, checkpoint
+
+
+
+def unlock_workspace_bundle(blob: bytes, backup_passphrase: str, withdrawal_passphrase: str,
+                            relationship_id: str) -> tuple[WorkspaceBackup, WithdrawalCheckpoint]:
+    return _unlock_workspace_bundle_members(
+        _read_workspace_bundle_members(blob), backup_passphrase, withdrawal_passphrase, relationship_id,
+    )
+
+
+def update_workspace_bundle(blob: bytes, later_blob: bytes, relationship_id: str, *,
+                            backup_passphrase: str, bundled_passphrase: str, later_passphrase: str) -> bytes:
+    members = _read_workspace_bundle_members(blob)
+    backup, current = _unlock_workspace_bundle_members(
+        members, backup_passphrase, bundled_passphrase, relationship_id,
+    )
+    later = unlock_withdrawal_checkpoint(later_blob, later_passphrase)
+    with _read_backup(backup, relationship_id) as (source, relationship):
+        _check_checkpoint(source, relationship, later, backup)
+        _compare_version(source, later)
+        _check_bundle_update(current, later)
+    return _pack_workspace_bundle(members[0], later_blob)
 
 
 def _check_bundle_update(initial: WithdrawalCheckpoint, later: WithdrawalCheckpoint) -> None:
@@ -398,7 +426,45 @@ def _is_workspace_zip(upload) -> bool:
     return getattr(upload, "name", "").lower().endswith(".zip") or upload.getvalue().startswith(b"PK")
 
 
+def _render_workspace_bundle_update(relationship_id: str) -> None:
+    state = st.session_state
+    with st.expander("Update the withdrawal file inside a backup ZIP"):
+        original = st.file_uploader("ZIP to update", type=["zip"], key="mvp41_bundle_update_original")
+        replacement = st.file_uploader("Newer withdrawal file", type=["mvp41withdrawals"],
+                                       key="mvp41_bundle_update_replacement")
+        original_blob = original.getvalue() if original is not None else None
+        replacement_blob = replacement.getvalue() if replacement is not None else None
+        previous = state.get("mvp41_updated_bundle")
+        if previous is not None and previous[:2] != (original_blob, replacement_blob):
+            state.pop("mvp41_updated_bundle", None)
+        with st.form("mvp41_update_bundle", clear_on_submit=True):
+            backup_secret = st.text_input("Backup passphrase for ZIP update", type="password")
+            current_secret = st.text_input("Current bundled withdrawal passphrase", type="password")
+            later_secret = st.text_input("Newer withdrawal file passphrase", type="password")
+            prepare = st.form_submit_button("Prepare updated ZIP")
+        if prepare:
+            state.pop("mvp41_updated_bundle", None)
+            try:
+                if original_blob is None or replacement_blob is None:
+                    raise ValueError("Select the ZIP and its newer withdrawal file.")
+                updated = update_workspace_bundle(
+                    original_blob, replacement_blob, relationship_id, backup_passphrase=backup_secret,
+                    bundled_passphrase=current_secret, later_passphrase=later_secret,
+                )
+            except ValueError as exc:
+                st.error(f"ZIP update blocked: {exc}")
+            except ERRORS:
+                st.error("Could not update the ZIP.")
+            else:
+                state.mvp41_updated_bundle = (original_blob, replacement_blob, updated)
+                st.success("Updated ZIP prepared. The encrypted backup was copied unchanged.")
+        if "mvp41_updated_bundle" in state:
+            st.download_button("Download updated ZIP", state.mvp41_updated_bundle[2],
+                               "synthetic-workspace-updated.zip", mime="application/zip")
+
+
 def render_workspace_backup(store: EncryptedMemoryStore, relationship_id: str) -> None:
+    _render_workspace_bundle_update(relationship_id)
     state = st.session_state
     with st.expander("Back up and restore synthetic workspace"):
         with st.form("mvp41_prepare_backup", clear_on_submit=True):
