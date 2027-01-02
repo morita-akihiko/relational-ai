@@ -490,3 +490,31 @@ Workspace backups include history already recorded when the backup is created.
 unapproved preview leaves no history, and reopen the workspace to verify the
 same history fields are displayed. The no-change test also checks that the
 history stays empty.
+
+## Windows account confirmation and session lock
+
+Install the updated requirements before launching. This slice is for a
+single user at an interactive Windows desktop. **Unlock synthetic memory**
+opens the Windows credential dialog. Enter the Windows account password
+there, and use the separate storage passphrase in the app. Windows verifies
+the password and the app compares the validated token SID with the SID of
+the Windows account running the server. The first successful unlock binds
+the sealed workspace to that SID. On restore to a different local installation,
+the destination keeps its own account binding. The Windows password is
+not sent through the browser or stored by the app. This slice uses account
+password confirmation; Windows Hello PIN and biometrics are outside it.
+
+**Lock workspace** clears the decrypted session state and requires Windows
+confirmation plus the storage passphrase again. An idle browser session locks
+after 15 minutes of no app activity. The active session checks the deadline
+every five seconds, and each full app run checks it before processing user
+actions. Closing and reopening in a new browser session requires a new
+unlock. Locking does not delete the sealed workspace or previously saved
+downloads.
+
+The test environment verifies app-level denial, owner SID mismatch, manual
+lock, timeouts and renewed authentication with an injected Windows boundary.
+The native Windows dialog, account provider compatibility and the live timer
+in an interactive Windows browser still need a synthetic Windows smoke test.
+With real history still out of scope, per-operation reauthentication and
+operational checks are separate work before enabling it.
