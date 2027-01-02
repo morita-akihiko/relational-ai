@@ -9,7 +9,10 @@ import streamlit as st
 from implementation.memory_governance import MemoryGovernance
 from implementation.mvp41_encrypted_store import EncryptedMemoryStore
 from implementation.mvp41_dialogue import render_dialogue
-from implementation.mvp41_legacy_migration import migrate_legacy_synthetic_store
+from implementation.mvp41_legacy_migration import (
+    LEGACY_FILENAMES, compare_legacy_synthetic_store, delete_verified_legacy_store,
+    migrate_legacy_synthetic_store,
+)
 from implementation.relational_continuity import RelationalContinuity
 from implementation.relational_history import Relationship
 from mvp4_app import ERRORS, memory_panel
@@ -65,7 +68,7 @@ def main() -> None:
 
     store = state.mvp41_workspace
     legacy_files = [
-        store.path.with_name(name) for name in ("encrypted-history.sqlite3", "history.sqlite3")
+        store.path.with_name(name) for name in LEGACY_FILENAMES
         if store.path.with_name(name).is_file()
     ]
     if legacy_files:
@@ -87,6 +90,49 @@ def main() -> None:
                                f"{counts['memory_tombstones']} deletion markers.")
             elif migrate:
                 st.error("Confirm that the source contains synthetic data only.")
+        with st.expander("Verify and delete a migrated legacy SQLite file"):
+            st.caption("Close the legacy app first. Deletion removes the selected local database file.")
+            source = st.selectbox("Legacy file to verify", legacy_files, format_func=lambda path: path.name)
+            with st.form("mvp41_legacy_verify", clear_on_submit=True):
+                verify_secret = st.text_input("Legacy passphrase for comparison (if encrypted)", type="password")
+                verify = st.form_submit_button("Compare legacy and sealed workspaces")
+            if verify:
+                state.pop("mvp41_legacy_comparison", None)
+                try:
+                    state.mvp41_legacy_comparison = compare_legacy_synthetic_store(
+                        source, store, SYNTHETIC_RELATIONSHIP_ID, verify_secret,
+                    )
+                except ERRORS:
+                    st.error("Could not compare the workspaces. The legacy file was kept.")
+            comparison = state.get("mvp41_legacy_comparison")
+            if comparison is not None and comparison.source == source:
+                st.table([{"Data": table, "Legacy": old, "Sealed": new, "Match": "Yes" if match else "No"}
+                          for table, old, new, match in comparison.counts])
+                if not comparison.matching:
+                    st.warning("The workspaces differ. The legacy file was kept.")
+                else:
+                    st.success("Source and destination match.")
+                    with st.form("mvp41_legacy_delete", clear_on_submit=True):
+                        delete_secret = st.text_input("Legacy passphrase for deletion check (if encrypted)",
+                                                      type="password")
+                        approved = st.checkbox("I authorize permanent deletion of this legacy SQLite file")
+                        delete = st.form_submit_button("Delete verified legacy file")
+                    if delete:
+                        try:
+                            delete_verified_legacy_store(
+                                source, store, SYNTHETIC_RELATIONSHIP_ID, delete_secret,
+                                reviewed=comparison, approved=approved,
+                            )
+                        except ERRORS:
+                            state.pop("mvp41_legacy_comparison", None)
+                            st.error("Deletion was blocked. The legacy file was kept.")
+                        else:
+                            state.pop("mvp41_legacy_comparison", None)
+                            state.mvp41_deleted_legacy_name = source.name
+                            st.rerun()
+    deleted_name = state.pop("mvp41_deleted_legacy_name", None)
+    if deleted_name:
+        st.success(f"Deleted legacy SQLite file: {deleted_name}")
     try:
         governance = MemoryGovernance(store, SYNTHETIC_RELATIONSHIP_ID)
         review_synthetic_import(governance)
