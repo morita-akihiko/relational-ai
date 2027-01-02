@@ -422,12 +422,15 @@ class MemoryStore:
             return snapshot
 
     def apply_transferred_withdrawals(self, relationship_id: str,
-                                      memory_ids: tuple[str, ...]) -> None:
+                                      memory_ids: tuple[str, ...], *, require_empty: bool = False) -> None:
         """Keep content-free replay blocks and withdraw any local active copies."""
         require_id(relationship_id)
         for memory_id in memory_ids:
             require_id(memory_id)
         with self._transaction() as db:
+            if require_empty and any(db.execute(f"SELECT 1 FROM {table} LIMIT 1").fetchone()
+                                     for table in ("memory_records", "relational_events", "memory_uses")):
+                raise ValueError("Restore requires a destination without existing history.")
             for memory_id in memory_ids:
                 row = self._latest(db, relationship_id, memory_id)
                 if row is not None and row["status"] in ("active", "disputed"):
