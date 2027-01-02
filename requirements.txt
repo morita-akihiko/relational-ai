@@ -1,4 +1,4 @@
-streamlit>=1.36
+streamlit>=1.37
 openai>=2.0,<3
 
 cryptography>=42
