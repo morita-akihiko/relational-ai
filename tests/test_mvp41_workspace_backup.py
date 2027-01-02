@@ -1,0 +1,105 @@
+import io
+import os
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import Mock, patch
+
+from streamlit.testing.v1 import AppTest
+
+from implementation.memory_store import StaleRevisionError
+from implementation.mvp41_encrypted_store import EncryptedMemoryStore
+from implementation.relational_history import MemoryCategory, MemoryProposal, MemoryScope, Relationship
+from mvp41_memory_transfer import export_synthetic_memory, parse_transfer
+from mvp41_workspace_backup import create_workspace_backup, restore_workspace_backup, unlock_workspace_backup
+
+
+class SyntheticWorkspaceBackupTest(unittest.TestCase):
+    def setUp(self):
+        self.home = Path(self.enterContext(TemporaryDirectory()))
+        self.relationship = "mvp41-local-synthetic"
+        self.source = self.open_store("source.sqlite3")
+        self.active = self.save(self.source, "active-id")
+        self.revoked = self.save(self.source, "withdrawn-id")
+        self.deleted = self.save(self.source, "deleted-id")
+        self.backup = create_workspace_backup(self.source, "synthetic backup secret")
+
+    def open_store(self, name):
+        store = EncryptedMemoryStore(self.home / name, "synthetic storage secret")
+        store.create_relationship(Relationship(self.relationship))
+        return store
+
+    def save(self, store, memory_id):
+        proposal = MemoryProposal(self.relationship, "fictional-source", "Fictional project note",
+                                  MemoryCategory.TURNING_POINT, MemoryScope.PROJECT, "fictional",
+                                  memory_id=memory_id)
+        store.confirm(self.relationship, proposal, confirmed=True)
+        return proposal
+
+    def test_screen_requires_authentication_and_review_before_restore(self):
+        settings = {"MVP41_LOCAL_SYNTHETIC": "1", "MVP41_ENABLE_LLM": "0"}
+        with (patch.dict(os.environ, settings),
+              patch("pathlib.Path.home", return_value=self.home),
+              patch("streamlit.get_option", return_value="127.0.0.1"),
+              patch("streamlit.file_uploader", side_effect=lambda *a, **kw:
+                    io.BytesIO(self.backup) if kw.get("key") == "mvp41_backup_upload" else None)):
+            app = AppTest.from_file("mvp41_app.py").run()
+            next(w for w in app.text_input if w.label == "Storage passphrase").set_value("synthetic storage secret")
+            next(b for b in app.button if b.label == "Unlock synthetic memory").click().run()
+            store = app.session_state.mvp41_workspace
+            def inspect(secret):
+                next(w for w in app.text_input if w.label == "Backup passphrase for restore").set_value(secret)
+                next(b for b in app.button if b.label == "Inspect workspace backup").click().run()
+
+            inspect("wrong passphrase")
+            self.assertTrue(app.error)
+            self.assertFalse(any(b.label == "Restore reviewed backup" for b in app.button))
+            inspect("synthetic backup secret")
+            self.assertEqual(store.list_memory(self.relationship), [])
+            self.assertTrue(next(b for b in app.button if b.label == "Restore reviewed backup").disabled)
+            next(c for c in app.checkbox if c.label.startswith("I checked for later withdrawals")).check().run()
+            next(b for b in app.button if b.label == "Restore reviewed backup").click().run()
+            self.assertFalse(app.exception)
+            self.assertEqual({r.proposal for r in store.list_memory(self.relationship)},
+                             {self.active, self.revoked, self.deleted})
+
+    def test_restore_preserves_known_withdrawals_over_older_backup(self):
+        self.source.revoke(self.relationship, self.revoked.memory_id, expected_version=1,
+                           retain_history=True, source_session_id="synthetic-withdrawal")
+        self.source.delete(self.relationship, self.deleted.memory_id, expected_version=1)
+        _, blocked = parse_transfer(export_synthetic_memory(self.source, self.relationship),
+                                    self.relationship)
+        target = self.open_store("destination.sqlite3")
+        target.apply_transferred_withdrawals(self.relationship, blocked)
+        restore_workspace_backup(unlock_workspace_backup(self.backup, "synthetic backup secret"),
+                                 target, self.relationship)
+        target = EncryptedMemoryStore(target.path, "synthetic storage secret")
+        self.assertEqual([r.proposal for r in target.list_memory(self.relationship)], [self.active])
+        for proposal in (self.revoked, self.deleted):
+            with self.assertRaises(StaleRevisionError):
+                target.confirm(self.relationship, proposal, confirmed=True)
+
+    def test_errors_preserve_existing_database_and_roll_back_uncommitted_restore(self):
+        image = unlock_workspace_backup(self.backup, "synthetic backup secret")
+        target = self.open_store("existing.sqlite3")
+        existing = self.save(target, "existing-id")
+        original = target.path.read_bytes()
+        with self.assertRaises(ValueError):
+            restore_workspace_backup(image, target, self.relationship)
+        self.assertEqual(target.path.read_bytes(), original)
+        self.assertEqual(target.list_memory(self.relationship)[0].proposal, existing)
+        damaged = self.backup[:-1] + bytes([self.backup[-1] ^ 1])
+        with self.assertRaises(ValueError):
+            unlock_workspace_backup(damaged, "synthetic backup secret")
+
+        empty = self.open_store("empty.sqlite3")
+        empty.apply_transferred_withdrawals(self.relationship, (self.revoked.memory_id,))
+        original = empty.path.read_bytes()
+        failing_cipher = Mock(wraps=empty._cipher)
+        failing_cipher.encrypt.side_effect = OSError("simulated commit failure")
+        with patch.object(empty, "_cipher", failing_cipher), self.assertRaises(OSError):
+            restore_workspace_backup(image, empty, self.relationship)
+        self.assertEqual(empty.path.read_bytes(), original)
+        self.assertEqual(empty.list_memory(self.relationship), [])
+        with self.assertRaises(StaleRevisionError):
+            empty.confirm(self.relationship, self.revoked, confirmed=True)
