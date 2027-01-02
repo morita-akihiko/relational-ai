@@ -22,7 +22,7 @@ SYNTHETIC_RELATIONSHIP_ID = "mvp41-local-synthetic"
 def open_synthetic_store(passphrase: str) -> EncryptedMemoryStore:
     directory = Path.home() / ".relational-ai-mvp41-synthetic"
     directory.mkdir(mode=0o700, exist_ok=True)
-    store = EncryptedMemoryStore(directory / "encrypted-history.sqlite3", passphrase)
+    store = EncryptedMemoryStore(directory / "sealed-history.sqlite3", passphrase)
     if store.get_relationship(SYNTHETIC_RELATIONSHIP_ID) is None:
         try:
             store.create_relationship(Relationship(relationship_id=SYNTHETIC_RELATIONSHIP_ID))
@@ -38,7 +38,7 @@ def main() -> None:
     if os.getenv("MVP41_LOCAL_SYNTHETIC") != "1" or st.get_option("server.address") != "127.0.0.1":
         st.error("Enable synthetic mode and bind the server to 127.0.0.1.")
         return
-    st.caption("Synthetic data only. Memory text is encrypted on this PC.")
+    st.caption("Synthetic data only. Memory and metadata are encrypted on this PC.")
     state = st.session_state
     use_model = False
     if os.getenv("MVP41_ENABLE_LLM") == "1":
