@@ -94,25 +94,32 @@ def _withdrawal_ids(db: sqlite3.Connection, relationship_id: str) -> frozenset[s
 
 
 def create_withdrawal_checkpoint(store: EncryptedMemoryStore, relationship_id: str,
-                                 passphrase: str, *, backup: WorkspaceBackup) -> bytes:
+                                 passphrase: str, *, backup: WorkspaceBackup,
+                                 initial: WithdrawalCheckpoint | None = None) -> bytes:
     if backup.backup_id is None or backup.created_at is None:
         raise ValueError("Create a backup with an ID before issuing withdrawals.")
     with store._transaction() as db:
-        return _issue_withdrawal_checkpoint(db, relationship_id, passphrase, backup)
+        return _issue_withdrawal_checkpoint(db, relationship_id, passphrase, backup, initial=initial)
 
 
-def _issue_withdrawal_checkpoint(db, relationship_id, passphrase, backup):
+def _issue_withdrawal_checkpoint(db, relationship_id, passphrase, backup, *, initial=None):
     with _read_backup(backup, relationship_id) as (source, relationship):
         row = db.execute("SELECT created_at FROM relationships WHERE relationship_id=?",
                          (relationship_id,)).fetchone()
         if row is None or row["created_at"] != relationship["created_at"]:
             raise ValueError("The backup belongs to a different workspace.")
         recorded = _recorded_version(db, (relationship_id, row["created_at"]))
+        previous_version = recorded["version"] if recorded is not None else 0
+        if initial is not None:
+            _check_checkpoint(source, relationship, initial, backup)
+            previous_version = max(previous_version, initial.version)
         checkpoint = WithdrawalCheckpoint(
             relationship_id, row["created_at"], _withdrawal_ids(db, relationship_id),
-            (recorded["version"] if recorded is not None else 0) + 1, utc_now(), backup.backup_id,
+            previous_version + 1, utc_now(), backup.backup_id,
         )
         _check_checkpoint(source, relationship, checkpoint, backup)
+        if initial is not None:
+            _check_bundle_update(initial, checkpoint)
         _compare_version(source, checkpoint)
         encrypted = encrypt_transfer(WITHDRAWALS_PREFIX + checkpoint.payload(), passphrase)
         _save_version(db, checkpoint)
@@ -387,6 +394,10 @@ def restore_workspace_backup(image: WorkspaceBackup, store: EncryptedMemoryStore
                 target.execute(f"INSERT INTO {table} ({projection}) VALUES ({placeholders})", tuple(row))
 
 
+def _is_workspace_zip(upload) -> bool:
+    return getattr(upload, "name", "").lower().endswith(".zip") or upload.getvalue().startswith(b"PK")
+
+
 def render_workspace_backup(store: EncryptedMemoryStore, relationship_id: str) -> None:
     state = st.session_state
     with st.expander("Back up and restore synthetic workspace"):
@@ -407,10 +418,13 @@ def render_workspace_backup(store: EncryptedMemoryStore, relationship_id: str) -
             st.download_button("Download backup and withdrawal ZIP", bundle,
                                "synthetic-workspace-pair.zip", mime="application/zip")
 
-        target_backup = st.file_uploader("Target backup for withdrawal export", type=["mvp41backup"],
-                                         key="mvp41_withdrawal_target")
+        target_backup = st.file_uploader("Target backup or ZIP for withdrawal export",
+                                         type=["mvp41backup", "zip"], key="mvp41_withdrawal_target")
+        target_is_bundle = target_backup is not None and _is_workspace_zip(target_backup)
         with st.form("mvp41_prepare_withdrawals", clear_on_submit=True):
             target_secret = st.text_input("Target backup passphrase", type="password")
+            bundled_secret = (st.text_input("Target ZIP bundled withdrawal passphrase", type="password")
+                              if target_is_bundle else "")
             secret = st.text_input("Withdrawal file passphrase", type="password")
             prepare_withdrawals = st.form_submit_button("Prepare encrypted withdrawal file")
         if prepare_withdrawals:
@@ -418,12 +432,22 @@ def render_workspace_backup(store: EncryptedMemoryStore, relationship_id: str) -
             try:
                 if target_backup is None:
                     raise ValueError("Select a target backup.")
-                target = unlock_workspace_backup(target_backup.getvalue(), target_secret)
+                if target_is_bundle:
+                    target, initial = unlock_workspace_bundle(
+                        target_backup.getvalue(), target_secret, bundled_secret, relationship_id,
+                    )
+                else:
+                    target, initial = unlock_workspace_backup(target_backup.getvalue(), target_secret), None
                 state.mvp41_withdrawal_download = create_withdrawal_checkpoint(
-                    store, relationship_id, secret, backup=target,
+                    store, relationship_id, secret, backup=target, initial=initial,
                 )
+            except ValueError as exc:
+                st.error(f"Withdrawal export blocked: {exc}")
             except ERRORS:
                 st.error("Could not prepare the withdrawal file. Check the target backup, its workspace and passphrases.")
+            else:
+                if target_is_bundle:
+                    st.success(f"Target ZIP verified. Withdrawal file issued for backup ID {target.backup_id}.")
         if "mvp41_withdrawal_download" in state:
             st.download_button("Download encrypted withdrawal file", state.mvp41_withdrawal_download,
                                WITHDRAWALS_FILENAME, mime="application/octet-stream")
@@ -435,7 +459,7 @@ def render_workspace_backup(store: EncryptedMemoryStore, relationship_id: str) -
             state.pop("mvp41_applied_checkpoint", None)
             return
         blob = upload.getvalue()
-        is_bundle = getattr(upload, "name", "").lower().endswith(".zip") or blob.startswith(b"PK")
+        is_bundle = _is_workspace_zip(upload)
         preview = state.get("mvp41_restore_preview")
         if preview is not None and preview[0] != blob:
             state.pop("mvp41_restore_preview", None)
