@@ -371,3 +371,25 @@ latest withdrawal file for that backup.
 152 tests passed using synthetic data, including the paired export screen,
 matching IDs, standalone later issuance and restore, and rollback of a
 failed pair preparation.
+
+## Restore directly from the paired ZIP
+
+Select the ZIP under **Encrypted workspace backup or ZIP** and provide both
+the backup and the bundled withdrawal passphrases. **Inspect workspace backup**
+reads the two expected archive members in memory without extracting files.
+The app authenticates both encrypted files and checks the workspace, backup ID,
+and withdrawal version and time before showing the restore actions. Missing,
+duplicate, extra, damaged, or mismatched members block that workflow.
+The ZIP format produced by the app uses two stored members.
+
+Choose **Apply bundled withdrawal file**, or select a later encrypted
+withdrawal file and choose **Verify and apply withdrawal file**. A later file
+must target the same backup, have a higher withdrawal version, and contain
+the bundled withdrawals. After applying either valid file, choose **Restore
+reviewed backup**. An invalid bundled file cannot be bypassed with a separate
+withdrawal file. The individual-file restore workflow remains available.
+
+154 tests passed using synthetic data. The UI test checks missing, modified
+and mismatched ZIP members and a direct ZIP restore with a later withdrawal
+file. A separate test restores the verified bundle using only its initial
+withdrawal file.
