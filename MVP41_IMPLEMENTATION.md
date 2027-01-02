@@ -266,3 +266,27 @@ withdrawal transfer separately from older backups.
 145 tests passed with synthetic data, including incorrect passphrases and
 tampering, preservation of existing history, rollback after a simulated seal
 failure, and filtering older backup records after applying newer withdrawals.
+
+## Required separate withdrawal file for restore
+
+In **Back up and restore synthetic workspace**, use **Prepare encrypted
+withdrawal file** and download the `.mvp41withdrawals` file from the backup
+source. The authenticated file carries workspace identity and withdrawal/deletion
+IDs, with no memory text or transcript. Generate a new one after withdrawals
+and keep the latest copy separately from older backups. A zero-ID file is
+valid and is required even when there are no withdrawals.
+
+On the destination, inspect the backup, select its latest withdrawal file,
+and choose **Verify and apply withdrawal file** with that file's passphrase.
+Only then is **Restore reviewed backup** enabled. The app checks that the
+workspace matches and that the file includes every withdrawal already recorded
+in the backup. A nonempty destination is rejected before applying markers.
+The restore transaction checks that the IDs are present and excludes matching
+older memory records, related events and use traces.
+
+An offline restore cannot determine whether a newer withdrawal file exists
+elsewhere. Use the most recent authenticated file from the source.
+
+146 tests passed. Coverage includes missing, damaged, unrelated and incomplete
+withdrawal files, a wrong passphrase in the UI, an explicitly empty file,
+older backup filtering, and rollback with a simulated commit failure.
