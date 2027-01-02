@@ -146,3 +146,30 @@ and its withdrawal IDs are applied.
 The synthetic suite passed 136 tests, including wrong-passphrase rejection in
 the app, altered and truncated ciphertext rejection, cross-store approval, and
 blocking older encrypted exports after a transferred withdrawal.
+
+## Encrypted local synthetic memory
+
+On startup, enter a storage passphrase in **Unlock synthetic memory**. The
+first unlock initializes `~/.relational-ai-mvp41-synthetic/encrypted-history.sqlite3`.
+Later browser sessions and process restarts require the same passphrase. A
+wrong passphrase leaves the workspace locked. The passphrase is independent
+of the one used for transfer files.
+
+SQLite stores authenticated ciphertext for memory text, including superseded
+revisions and redaction placeholders. The key is derived from a random
+per-store salt, and each encrypted value has a fresh nonce and is bound to
+its relationship, memory ID and revision. The derived key stays in the
+unlocked application session. IDs, event metadata, scope, timestamps, and
+withdrawal markers remain readable in SQLite. There is no plaintext history
+download in MVP4.1; use the encrypted transfer workflow.
+
+The legacy `history.sqlite3` is not read or changed by the new app. To carry
+forward synthetic memory from that file, use the preceding version
+(`290bf2b`) to prepare an encrypted transfer, including withdrawal markers,
+then apply those markers and reapprove the desired items in the encrypted
+workspace. Old plaintext files and backups are not erased by this process.
+
+137 tests passed. Coverage includes the UI refusing a wrong storage
+passphrase, the correct passphrase restoring usage in a new app session,
+verification of ciphertext in SQLite, encrypted revision redaction, and
+a stale import blocked after withdrawal and reopening the encrypted store.
