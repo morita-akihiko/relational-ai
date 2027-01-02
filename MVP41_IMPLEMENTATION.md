@@ -471,3 +471,22 @@ bytes are preserved and the previous ZIP remains available.
 158 synthetic tests passed, including preview without issuance, explicit
 approval in both update paths, and unchanged stored state after a no-op
 or a stale approval.
+
+## Approved ZIP update history
+
+**ZIP update history** lists each successfully prepared, approved ZIP update
+with its backup ID, UTC update time, previous and new withdrawal versions, and
+added withdrawal or deletion IDs. It records preparation of the new ZIP, not
+whether a browser downloaded the file. Both the current-workspace update and
+standalone withdrawal replacement use this history.
+
+The history is inside the authenticated encrypted SQLite image. For a current
+workspace update, issuing the withdrawal version and writing the history entry
+commit together. The app returns the ZIP only after the history entry commits.
+Preview, no-op, failed validation, and unapproved updates do not add entries.
+Workspace backups include history already recorded when the backup is created.
+
+158 synthetic tests passed. The UI tests check both update paths, confirm an
+unapproved preview leaves no history, and reopen the workspace to verify the
+same history fields are displayed. The no-change test also checks that the
+history stays empty.
