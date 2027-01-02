@@ -18,6 +18,8 @@ from implementation.relational_history import MemoryCategory, MemoryProposal, Me
 
 class LegacySyntheticMigrationTest(unittest.TestCase):
     def setUp(self):
+        self.enterContext(patch("implementation.mvp41_windows_auth.confirm_windows_owner",
+                                return_value="S-1-5-21-1000"))
         self.directory = Path(self.enterContext(TemporaryDirectory()))
         self.source = self.directory / "history.sqlite3"
         self.target = EncryptedMemoryStore(self.directory / "sealed-history.sqlite3", "new synthetic secret")
