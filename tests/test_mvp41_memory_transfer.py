@@ -19,6 +19,8 @@ from mvp41_memory_transfer import export_synthetic_memory, parse_transfer
 
 class SyntheticTransferTest(unittest.TestCase):
     def setUp(self):
+        self.enterContext(patch("implementation.mvp41_windows_auth.confirm_windows_owner",
+                                return_value="S-1-5-21-1000"))
         self.home = Path(self.enterContext(TemporaryDirectory()))
         self.source = MemoryStore(self.home / "source.sqlite3")
         self.source.create_relationship(Relationship("source"))
