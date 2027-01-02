@@ -8,14 +8,16 @@ from io import BytesIO
 import json
 import sqlite3
 from uuid import UUID, uuid4
-from zipfile import ZipFile
+from zipfile import ZIP_STORED, BadZipFile, ZipFile
 
 import streamlit as st
 
 from implementation.memory_store import STORAGE_SCHEMA_VERSION
 from implementation.mvp41_encrypted_store import EncryptedMemoryStore
 from implementation.mvp41_legacy_migration import TABLES
-from implementation.mvp41_transfer_encryption import decrypt_transfer, encrypt_transfer
+from implementation.mvp41_transfer_encryption import (
+    HEADER_BYTES, MAX_PAYLOAD_BYTES, TAG_BYTES, decrypt_transfer, encrypt_transfer,
+)
 from implementation.relational_history import require_id, utc_now
 from mvp4_app import ERRORS
 
@@ -247,6 +249,37 @@ def create_workspace_backup_bundle(store: EncryptedMemoryStore, relationship_id:
     return output.getvalue()
 
 
+def unlock_workspace_bundle(blob: bytes, backup_passphrase: str, withdrawal_passphrase: str,
+                            relationship_id: str) -> tuple[WorkspaceBackup, WithdrawalCheckpoint]:
+    member_limit = HEADER_BYTES + MAX_PAYLOAD_BYTES + TAG_BYTES
+    if len(blob) > 2 * member_limit + 4096:
+        raise ValueError("Backup ZIP exceeds the size limit.")
+    try:
+        with ZipFile(BytesIO(blob)) as archive:
+            members = archive.infolist()
+            if (len(members) != 2 or {entry.filename for entry in members}
+                    != {BACKUP_FILENAME, WITHDRAWALS_FILENAME}):
+                raise ValueError("Backup ZIP must contain exactly the backup and withdrawal files.")
+            if any(entry.compress_type != ZIP_STORED or entry.flag_bits & 1
+                   or entry.file_size > member_limit or entry.compress_size != entry.file_size
+                   for entry in members):
+                raise ValueError("Invalid backup ZIP member.")
+            backup = unlock_workspace_backup(archive.read(BACKUP_FILENAME), backup_passphrase)
+            checkpoint = unlock_withdrawal_checkpoint(archive.read(WITHDRAWALS_FILENAME), withdrawal_passphrase)
+    except (BadZipFile, EOFError, RuntimeError) as exc:
+        raise ValueError("Invalid backup ZIP.") from exc
+    with _read_backup(backup, relationship_id) as (source, relationship):
+        _check_checkpoint(source, relationship, checkpoint, backup)
+        _compare_version(source, checkpoint)
+    return backup, checkpoint
+
+
+def _check_bundle_update(initial: WithdrawalCheckpoint, later: WithdrawalCheckpoint) -> None:
+    if (later.version <= initial.version or later.issued_at < initial.issued_at
+            or not initial.memory_ids <= later.memory_ids):
+        raise ValueError("Use a later withdrawal version that includes the bundled withdrawals.")
+
+
 def unlock_workspace_backup(blob: bytes, passphrase: str) -> WorkspaceBackup:
     payload = decrypt_transfer(blob, passphrase)
     if payload.startswith(LEGACY_BACKUP_PREFIX):
@@ -395,32 +428,40 @@ def render_workspace_backup(store: EncryptedMemoryStore, relationship_id: str) -
             st.download_button("Download encrypted withdrawal file", state.mvp41_withdrawal_download,
                                WITHDRAWALS_FILENAME, mime="application/octet-stream")
 
-        upload = st.file_uploader("Encrypted workspace backup", type=["mvp41backup"], key="mvp41_backup_upload")
+        upload = st.file_uploader("Encrypted workspace backup or ZIP", type=["mvp41backup", "zip"],
+                                  key="mvp41_backup_upload")
         if upload is None:
             state.pop("mvp41_restore_preview", None)
             state.pop("mvp41_applied_checkpoint", None)
             return
         blob = upload.getvalue()
+        is_bundle = getattr(upload, "name", "").lower().endswith(".zip") or blob.startswith(b"PK")
         preview = state.get("mvp41_restore_preview")
         if preview is not None and preview[0] != blob:
             state.pop("mvp41_restore_preview", None)
         with st.form("mvp41_decrypt_backup", clear_on_submit=True):
             password = st.text_input("Backup passphrase for restore", type="password")
+            bundle_secret = st.text_input("Bundled withdrawal passphrase", type="password") if is_bundle else ""
             inspect = st.form_submit_button("Inspect workspace backup")
         if inspect:
             state.pop("mvp41_restore_preview", None)
             state.pop("mvp41_applied_checkpoint", None)
             state.pop("mvp41_checkpoint_comparison", None)
             try:
-                image = unlock_workspace_backup(blob, password)
+                if is_bundle:
+                    image, initial = unlock_workspace_bundle(blob, password, bundle_secret, relationship_id)
+                else:
+                    image, initial = unlock_workspace_backup(blob, password), None
                 counts = inspect_workspace_backup(image, relationship_id)
+            except ValueError as exc:
+                st.error(f"Backup or ZIP rejected: {exc}")
             except ERRORS:
                 st.error("Could not authenticate or validate the backup.")
             else:
-                state.mvp41_restore_preview = (blob, image, counts)
+                state.mvp41_restore_preview = (blob, image, counts, initial)
         preview = state.get("mvp41_restore_preview")
         if preview is not None:
-            _, image, counts = preview
+            _, image, counts, initial = preview
             st.table([{"Data": table, "Records": count} for table, count in counts.items()])
             with _read_backup(image, relationship_id) as (source, relationship):
                 same_lineage = relationship["created_at"]
@@ -434,12 +475,25 @@ def render_workspace_backup(store: EncryptedMemoryStore, relationship_id: str) -
             st.caption(f"Backup version {version} · created {created_at.isoformat()} · ID {image.backup_id}")
             st.caption("Latest version cannot be verified across offline devices. "
                        "Select the newest withdrawal file from the source, even if it has zero IDs.")
-            withdrawal_file = st.file_uploader("Encrypted withdrawal file", type=["mvp41withdrawals"],
+            if initial is not None:
+                st.caption(f"ZIP verified: both files share backup ID {initial.backup_id}. "
+                           f"Bundled withdrawal version {initial.version}.")
+            withdrawal_file = st.file_uploader(
+                "Later encrypted withdrawal file (optional)" if initial is not None else "Encrypted withdrawal file",
+                type=["mvp41withdrawals"],
                                                key="mvp41_withdrawal_upload")
             withdrawal_blob = withdrawal_file.getvalue() if withdrawal_file is not None else None
             applied = state.get("mvp41_applied_checkpoint")
             if applied is not None and (applied[0], applied[1]) != (blob, withdrawal_blob):
                 state.pop("mvp41_applied_checkpoint", None)
+            if initial is not None and withdrawal_blob is None and st.button("Apply bundled withdrawal file"):
+                state.pop("mvp41_applied_checkpoint", None)
+                try:
+                    apply_backup_withdrawals(image, store, relationship_id, initial)
+                except ERRORS:
+                    st.error("Could not apply the bundled withdrawals. Check the recorded version and destination.")
+                else:
+                    state.mvp41_applied_checkpoint = (blob, None, initial)
             if withdrawal_blob is not None:
                 with st.form("mvp41_apply_checkpoint", clear_on_submit=True):
                     secret = st.text_input("Withdrawal passphrase for restore", type="password")
@@ -461,7 +515,11 @@ def render_workspace_backup(store: EncryptedMemoryStore, relationship_id: str) -
                         )
                         if same_workspace and new_enough and same_backup:
                             try:
+                                if initial is not None:
+                                    _check_bundle_update(initial, checkpoint)
                                 apply_backup_withdrawals(image, store, relationship_id, checkpoint)
+                            except ValueError as exc:
+                                st.error(f"Could not apply withdrawal file: {exc}")
                             except ERRORS:
                                 st.error("Could not apply this withdrawal version. Check its version and destination.")
                             else:
