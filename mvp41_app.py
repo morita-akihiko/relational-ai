@@ -9,6 +9,7 @@ import streamlit as st
 from implementation.memory_governance import MemoryGovernance
 from implementation.mvp41_encrypted_store import EncryptedMemoryStore
 from implementation.mvp41_dialogue import render_dialogue
+from implementation.mvp41_legacy_migration import migrate_legacy_synthetic_store
 from implementation.relational_continuity import RelationalContinuity
 from implementation.relational_history import Relationship
 from mvp4_app import ERRORS, memory_panel
@@ -63,6 +64,29 @@ def main() -> None:
         st.rerun()
 
     store = state.mvp41_workspace
+    legacy_files = [
+        store.path.with_name(name) for name in ("encrypted-history.sqlite3", "history.sqlite3")
+        if store.path.with_name(name).is_file()
+    ]
+    if legacy_files:
+        with st.expander("Migrate a legacy synthetic SQLite workspace"):
+            st.caption("Choose a synthetic-only source. Migration requires an empty sealed workspace "
+                       "and keeps the source file.")
+            with st.form("mvp41_legacy_migration", clear_on_submit=True):
+                source = st.selectbox("Legacy SQLite file", legacy_files, format_func=lambda path: path.name)
+                legacy_secret = st.text_input("Legacy passphrase (encrypted-history.sqlite3 only)", type="password")
+                confirm = st.checkbox("I confirm this workspace contains synthetic data only")
+                migrate = st.form_submit_button("Migrate legacy workspace")
+            if migrate and confirm:
+                try:
+                    counts = migrate_legacy_synthetic_store(source, store, SYNTHETIC_RELATIONSHIP_ID, legacy_secret)
+                except ERRORS:
+                    st.error("Migration failed. Check the legacy passphrase, source format and destination.")
+                else:
+                    st.success(f"Migrated {counts['memory_records']} memory revisions and "
+                               f"{counts['memory_tombstones']} deletion markers.")
+            elif migrate:
+                st.error("Confirm that the source contains synthetic data only.")
     try:
         governance = MemoryGovernance(store, SYNTHETIC_RELATIONSHIP_ID)
         review_synthetic_import(governance)
