@@ -218,3 +218,24 @@ remain on disk under the user's control.
 141 tests passed, including explicit UI confirmation, preservation of source,
 scope, expiry and both withdrawal forms, and a simulated failure sealing the
 destination that leaves both database files unchanged before retry.
+
+## Verify and delete the legacy file
+
+Close the old application. In the new app, open **Verify and delete a migrated
+legacy SQLite file**, select the source, and click **Compare legacy and sealed
+workspaces**. Supply the legacy passphrase for a source encrypted by the older
+version. The comparison shows row totals and exact-match results for the
+relationship, memory revisions (including provenance, scope and expiry),
+events, use records, and deletion markers. Equal totals alone do not pass.
+
+After a match, explicitly authorize permanent deletion, supply the legacy
+passphrase again if needed, and choose **Delete verified legacy file**. The app
+reopens and compares both stores again and checks the identity and fingerprint
+of the selected file. It refuses deletion with a mismatch, absent authorization,
+an invalid passphrase, or active SQLite sidecar files. Only the selected legacy
+SQLite file in the workspace directory is deleted. Copies and backup files are
+outside this action, and file deletion does not promise forensic erasure.
+
+142 tests passed. Synthetic UI tests verify retention before approval and
+deletion after approval; a changed scope with equal row counts blocks deletion
+even after a previously successful comparison.
