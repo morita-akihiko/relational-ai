@@ -15,7 +15,7 @@ MAX_PAYLOAD_BYTES = 1024 * 1024
 HEADER_BYTES = len(MAGIC) + SALT_BYTES + NONCE_BYTES
 
 
-def _cipher(passphrase: str, salt: bytes) -> AESGCM:
+def derive_passphrase_cipher(passphrase: str, salt: bytes) -> AESGCM:
     secret = passphrase.encode("utf-8")
     if not passphrase.strip() or len(secret) > 1024:
         raise ValueError("Enter a nonempty passphrase of at most 1024 UTF-8 bytes.")
@@ -28,7 +28,7 @@ def encrypt_transfer(payload: bytes, passphrase: str) -> bytes:
         raise ValueError("Transfer exceeds 1 MiB.")
     salt, nonce = os.urandom(SALT_BYTES), os.urandom(NONCE_BYTES)
     header = MAGIC + salt + nonce
-    return header + _cipher(passphrase, salt).encrypt(nonce, payload, header)
+    return header + derive_passphrase_cipher(passphrase, salt).encrypt(nonce, payload, header)
 
 
 def decrypt_transfer(blob: bytes, passphrase: str) -> bytes:
@@ -39,6 +39,6 @@ def decrypt_transfer(blob: bytes, passphrase: str) -> bytes:
     salt = header[len(MAGIC):len(MAGIC) + SALT_BYTES]
     nonce = header[-NONCE_BYTES:]
     try:
-        return _cipher(passphrase, salt).decrypt(nonce, blob[HEADER_BYTES:], header)
+        return derive_passphrase_cipher(passphrase, salt).decrypt(nonce, blob[HEADER_BYTES:], header)
     except InvalidTag as exc:
         raise ValueError("The encrypted transfer could not be authenticated.") from exc
