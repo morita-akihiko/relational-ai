@@ -8,6 +8,7 @@ import streamlit as st
 
 from implementation.memory_governance import MemoryGovernance
 from implementation.memory_store import MemoryStore
+from implementation.mvp41_transfer_encryption import decrypt_transfer, encrypt_transfer
 from implementation.relational_history import (
     MemoryCategory, MemoryProposal, MemoryScope, require_id, utc_now,
 )
@@ -85,21 +86,45 @@ def parse_transfer(raw: bytes, relationship_id: str) -> tuple[tuple[TransferItem
 def render_memory_transfer(store: MemoryStore, governance: MemoryGovernance) -> None:
     relationship_id = governance.relationship_id
     with st.expander("Transfer approved synthetic memory"):
-        try:
-            payload = export_synthetic_memory(store, relationship_id)
-        except ERRORS:
-            st.error("The synthetic transfer could not be prepared.")
-        else:
-            st.download_button("Export synthetic memory", payload, file_name="synthetic-memory-transfer.json",
-                               mime="application/json")
-        file = st.file_uploader("Synthetic memory transfer", type=["json"], key="mvp41_transfer")
+        with st.form("mvp41_encrypt_transfer", clear_on_submit=True):
+            export_secret = st.text_input("Export passphrase", type="password")
+            prepare = st.form_submit_button("Prepare encrypted export")
+        if prepare:
+            st.session_state.pop("mvp41_encrypted_export", None)
+            try:
+                payload = export_synthetic_memory(store, relationship_id)
+                st.session_state.mvp41_encrypted_export = encrypt_transfer(payload, export_secret)
+            except ERRORS:
+                st.error("Could not prepare the encrypted transfer. Check the passphrase and transfer size.")
+        download = st.session_state.get("mvp41_encrypted_export")
+        if download is not None:
+            st.download_button("Download encrypted synthetic memory", download,
+                               file_name="synthetic-memory-transfer.mvp41",
+                               mime="application/octet-stream")
+
+        file = st.file_uploader("Encrypted synthetic memory transfer", type=["mvp41"], key="mvp41_transfer")
         if file is None:
+            st.session_state.pop("mvp41_decrypted_transfer", None)
             return
-        try:
-            items, withdrawn_ids = parse_transfer(file.getvalue(), relationship_id)
-        except ValueError:
-            st.error("Invalid synthetic memory transfer.")
+        blob = file.getvalue()
+        previous = st.session_state.get("mvp41_decrypted_transfer")
+        if previous is not None and previous[0] != blob:
+            st.session_state.pop("mvp41_decrypted_transfer", None)
+        with st.form("mvp41_decrypt_transfer", clear_on_submit=True):
+            import_secret = st.text_input("Import passphrase", type="password")
+            unlock = st.form_submit_button("Decrypt transfer")
+        if unlock:
+            st.session_state.pop("mvp41_decrypted_transfer", None)
+            try:
+                items, withdrawn_ids = parse_transfer(decrypt_transfer(blob, import_secret), relationship_id)
+            except ValueError:
+                st.error("Could not decrypt and validate the transfer. Check the passphrase and file.")
+            else:
+                st.session_state.mvp41_decrypted_transfer = (blob, items, withdrawn_ids)
+        review = st.session_state.get("mvp41_decrypted_transfer")
+        if review is None:
             return
+        _, items, withdrawn_ids = review
         if withdrawn_ids:
             st.caption("Confirm withdrawal IDs to stop their use here and block older imports.")
             st.code("\n".join(withdrawn_ids))
