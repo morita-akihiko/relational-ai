@@ -373,10 +373,10 @@ class MemoryStore:
                 placeholders = ",".join("?" for _ in event_ids)
                 db.execute(f"DELETE FROM relational_events WHERE relationship_id=? AND event_id IN ({placeholders})",
                            (relationship_id, *event_ids))
-            db.execute("INSERT INTO memory_tombstones VALUES (?, ?)", (relationship_id, memory_id))
+            db.execute("INSERT OR IGNORE INTO memory_tombstones VALUES (?, ?)", (relationship_id, memory_id))
             return True
 
-    def export_snapshot(self, relationship_id: str) -> dict:
+    def export_snapshot(self, relationship_id: str, *, include_tombstones: bool = False) -> dict:
         """Return one consistent, relationship-scoped snapshot, not a saved file."""
         require_id(relationship_id)
         with self._transaction() as db:
@@ -384,7 +384,7 @@ class MemoryStore:
                              (relationship_id,)).fetchone()
             if rel is None:
                 raise ValueError("Unknown relationship.")
-            return {
+            snapshot = {
                 "format": "relational-ai-history",
                 "format_version": 1,
                 "exported_at": _time(utc_now()),
@@ -399,6 +399,35 @@ class MemoryStore:
                     "SELECT * FROM memory_uses WHERE relationship_id=? ORDER BY created_at, use_id",
                     (relationship_id,))],
             }
+
+            if include_tombstones:
+                snapshot["deleted_memory_ids"] = [row[0] for row in db.execute(
+                    "SELECT memory_id FROM memory_tombstones WHERE relationship_id=? ORDER BY memory_id",
+                    (relationship_id,))]
+            return snapshot
+
+    def apply_transferred_withdrawals(self, relationship_id: str,
+                                      memory_ids: tuple[str, ...]) -> None:
+        """Keep content-free replay blocks and withdraw any local active copies."""
+        require_id(relationship_id)
+        for memory_id in memory_ids:
+            require_id(memory_id)
+        with self._transaction() as db:
+            for memory_id in memory_ids:
+                row = self._latest(db, relationship_id, memory_id)
+                if row is not None and row["status"] in ("active", "disputed"):
+                    event = RelationalEvent(
+                        relationship_id, "synthetic-transfer", EventType.MEMORY_REVOKED,
+                        "user", related_event_id=row["source_event_id"],
+                    )
+                    self._insert_event(db, event)
+                    db.execute(
+                        "UPDATE memory_records SET status='revoked' "
+                        "WHERE relationship_id=? AND memory_id=? AND version=?",
+                        (relationship_id, memory_id, row["version"]),
+                    )
+                db.execute("INSERT OR IGNORE INTO memory_tombstones VALUES (?, ?)",
+                           (relationship_id, memory_id))
 
     def list_relationships(self) -> list[Relationship]:
         """Local single-operator namespace selector, not authentication."""
