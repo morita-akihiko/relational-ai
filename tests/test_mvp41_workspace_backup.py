@@ -404,3 +404,79 @@ class SyntheticWorkspaceBackupTest(unittest.TestCase):
         restore_workspace_backup(backup, target, self.relationship, checkpoint=initial)
         self.assertEqual({r.proposal for r in target.list_memory(self.relationship)},
                          {self.active, self.revoked, self.deleted})
+
+    def test_later_issue_screen_accepts_zip_and_rejects_bad_members(self):
+        backup_secret, withdrawal_secret = "synthetic backup secret", "synthetic withdrawal secret"
+        bundle = create_workspace_backup_bundle(self.source, self.relationship, backup_secret, withdrawal_secret)
+        second = create_workspace_backup_bundle(self.source, self.relationship, backup_secret, withdrawal_secret)
+        with ZipFile(io.BytesIO(bundle)) as archive:
+            raw_backup = archive.read(BACKUP_FILENAME)
+            raw_withdrawals = archive.read(WITHDRAWALS_FILENAME)
+        with ZipFile(io.BytesIO(second)) as archive:
+            incompatible = archive.read(WITHDRAWALS_FILENAME)
+
+        def pack(withdrawals):
+            output = io.BytesIO()
+            with ZipFile(output, "w") as archive:
+                archive.writestr(BACKUP_FILENAME, raw_backup)
+                if withdrawals is not None:
+                    archive.writestr(WITHDRAWALS_FILENAME, withdrawals)
+            return output.getvalue()
+
+        self.source.delete(self.relationship, self.deleted.memory_id, expected_version=1)
+        directory = self.home / ".relational-ai-mvp41-synthetic"
+        directory.mkdir()
+        app_path = directory / "sealed-history.sqlite3"
+        app_path.write_bytes(self.source.path.read_bytes())
+        uploads = {}
+        settings = {"MVP41_LOCAL_SYNTHETIC": "1", "MVP41_ENABLE_LLM": "0"}
+        with (patch.dict(os.environ, settings),
+              patch("pathlib.Path.home", return_value=self.home),
+              patch("streamlit.get_option", return_value="127.0.0.1"),
+              patch("streamlit.file_uploader", side_effect=lambda *a, **kw:
+                    io.BytesIO(uploads[kw["key"]]) if kw.get("key") in uploads else None)):
+            app = AppTest.from_file("mvp41_app.py").run()
+
+            def enter(label, value):
+                next(w for w in app.text_input if w.label == label).set_value(value)
+
+            def press(label):
+                next(b for b in app.button if b.label == label).click().run()
+
+            enter("Storage passphrase", "synthetic storage secret")
+            press("Unlock synthetic memory")
+
+            def issue(candidate):
+                uploads["mvp41_withdrawal_target"] = candidate
+                app.run()
+                enter("Target backup passphrase", backup_secret)
+                enter("Target ZIP bundled withdrawal passphrase", withdrawal_secret)
+                enter("Withdrawal file passphrase", "later synthetic secret")
+                press("Prepare encrypted withdrawal file")
+
+            damaged = raw_withdrawals[:-1] + bytes([raw_withdrawals[-1] ^ 1])
+            before = app_path.read_bytes()
+            for candidate, error in (
+                (pack(None), "exactly"),
+                (pack(damaged), "authenticated"),
+                (pack(incompatible), "different backup ID"),
+            ):
+                issue(candidate)
+                self.assertTrue(any(error in entry.value for entry in app.error))
+                self.assertNotIn("mvp41_withdrawal_download", app.session_state)
+                self.assertEqual(app_path.read_bytes(), before)
+
+            issue(bundle)
+            self.assertFalse(app.exception)
+            self.assertTrue(any("Target ZIP verified" in entry.value for entry in app.success))
+            later_blob = app.session_state.mvp41_withdrawal_download
+
+        backup, initial = unlock_workspace_bundle(bundle, backup_secret, withdrawal_secret, self.relationship)
+        later = unlock_withdrawal_checkpoint(later_blob, "later synthetic secret")
+        self.assertEqual(later.backup_id, initial.backup_id)
+        self.assertGreater(later.version, initial.version)
+        target = self.open_store("zip-issue-restore.sqlite3")
+        apply_backup_withdrawals(backup, target, self.relationship, later)
+        restore_workspace_backup(backup, target, self.relationship, checkpoint=later)
+        self.assertEqual({r.proposal for r in target.list_memory(self.relationship)},
+                         {self.active, self.revoked})
