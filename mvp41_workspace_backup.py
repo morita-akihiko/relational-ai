@@ -1,6 +1,8 @@
 """Authenticated synthetic workspace backup and transactional restore."""
 
 from contextlib import closing, contextmanager
+from dataclasses import dataclass
+import json
 import sqlite3
 
 import streamlit as st
@@ -9,9 +11,76 @@ from implementation.memory_store import STORAGE_SCHEMA_VERSION
 from implementation.mvp41_encrypted_store import EncryptedMemoryStore
 from implementation.mvp41_legacy_migration import TABLES
 from implementation.mvp41_transfer_encryption import decrypt_transfer, encrypt_transfer
+from implementation.relational_history import require_id
 from mvp4_app import ERRORS
 
 BACKUP_PREFIX = b"MVP41-SYNTHETIC-WORKSPACE\x01"
+
+
+WITHDRAWALS_PREFIX = b"MVP41-SYNTHETIC-WITHDRAWALS\x01"
+
+
+@dataclass(frozen=True)
+class WithdrawalCheckpoint:
+    relationship_id: str
+    workspace_created_at: str
+    memory_ids: frozenset[str]
+
+
+def _withdrawal_ids(db: sqlite3.Connection, relationship_id: str) -> frozenset[str]:
+    return frozenset(row[0] for row in db.execute(
+        "SELECT memory_id FROM memory_tombstones WHERE relationship_id=? "
+        "UNION SELECT memory_id FROM memory_records WHERE relationship_id=? AND status='revoked'",
+        (relationship_id, relationship_id),
+    ))
+
+
+def create_withdrawal_checkpoint(store: EncryptedMemoryStore, relationship_id: str,
+                                 passphrase: str) -> bytes:
+    with store._transaction() as db:
+        row = db.execute("SELECT created_at FROM relationships WHERE relationship_id=?",
+                         (relationship_id,)).fetchone()
+        if row is None:
+            raise ValueError("Unknown workspace.")
+        payload = {
+            "relationship_id": relationship_id,
+            "workspace_created_at": row["created_at"],
+            "withdrawn_ids": sorted(_withdrawal_ids(db, relationship_id)),
+        }
+    return encrypt_transfer(WITHDRAWALS_PREFIX + json.dumps(payload).encode("utf-8"), passphrase)
+
+
+def unlock_withdrawal_checkpoint(blob: bytes, passphrase: str) -> WithdrawalCheckpoint:
+    payload = decrypt_transfer(blob, passphrase)
+    if not payload.startswith(WITHDRAWALS_PREFIX):
+        raise ValueError("Not a withdrawal checkpoint.")
+    try:
+        data = json.loads(payload[len(WITHDRAWALS_PREFIX):])
+    except (ValueError, RecursionError) as exc:
+        raise ValueError("Invalid withdrawal checkpoint.") from exc
+    if not isinstance(data, dict) or not isinstance(data.get("workspace_created_at"), str):
+        raise ValueError("Invalid withdrawal checkpoint.")
+    relationship_id, ids = data.get("relationship_id"), data.get("withdrawn_ids")
+    require_id(relationship_id)
+    if not isinstance(ids, list):
+        raise ValueError("Invalid withdrawal IDs.")
+    for memory_id in ids:
+        require_id(memory_id)
+    return WithdrawalCheckpoint(relationship_id, data["workspace_created_at"], frozenset(ids))
+
+
+def _check_checkpoint(source, relationship, checkpoint):
+    if (checkpoint is None or checkpoint.relationship_id != relationship["relationship_id"]
+            or checkpoint.workspace_created_at != relationship["created_at"]
+            or not _withdrawal_ids(source, relationship["relationship_id"]) <= checkpoint.memory_ids):
+        raise ValueError("A matching withdrawal checkpoint is required.")
+
+
+def apply_backup_withdrawals(image: bytes, store: EncryptedMemoryStore, relationship_id: str,
+                             checkpoint: WithdrawalCheckpoint) -> None:
+    with _read_backup(image, relationship_id) as (source, relationship):
+        _check_checkpoint(source, relationship, checkpoint)
+    store.apply_transferred_withdrawals(relationship_id, tuple(sorted(checkpoint.memory_ids)), require_empty=True)
 
 
 def create_workspace_backup(store: EncryptedMemoryStore, passphrase: str) -> bytes:
@@ -54,15 +123,19 @@ def inspect_workspace_backup(image: bytes, relationship_id: str) -> dict[str, in
                 for table in TABLES}
 
 
-def restore_workspace_backup(image: bytes, store: EncryptedMemoryStore, relationship_id: str) -> None:
+def restore_workspace_backup(image: bytes, store: EncryptedMemoryStore, relationship_id: str,
+                             *, checkpoint: WithdrawalCheckpoint | None = None) -> None:
     """Restore into an empty destination while preserving local withdrawal markers."""
     with _read_backup(image, relationship_id) as (source, relationship), store._transaction() as target:
+        _check_checkpoint(source, relationship, checkpoint)
         if any(target.execute(f"SELECT 1 FROM {table} LIMIT 1").fetchone()
                for table in ("memory_records", "relational_events", "memory_uses")):
             raise ValueError("Restore requires a destination without existing history.")
         blocked = {row["memory_id"] for row in target.execute(
             "SELECT memory_id FROM memory_tombstones WHERE relationship_id=?", (relationship_id,)
         )}
+        if not checkpoint.memory_ids <= blocked:
+            raise ValueError("Apply the withdrawal checkpoint before restoring.")
         # Preserve metadata of unaffected records without copying blocked versions or their event families.
         events = source.execute("SELECT * FROM relational_events").fetchall()
         excluded_events = {row["source_event_id"] for row in source.execute(
@@ -111,9 +184,23 @@ def render_workspace_backup(store: EncryptedMemoryStore, relationship_id: str) -
             st.download_button("Download encrypted workspace backup", backup, "synthetic-workspace.mvp41backup",
                                mime="application/octet-stream")
 
+        with st.form("mvp41_prepare_withdrawals", clear_on_submit=True):
+            secret = st.text_input("Withdrawal file passphrase", type="password")
+            prepare_withdrawals = st.form_submit_button("Prepare encrypted withdrawal file")
+        if prepare_withdrawals:
+            state.pop("mvp41_withdrawal_download", None)
+            try:
+                state.mvp41_withdrawal_download = create_withdrawal_checkpoint(store, relationship_id, secret)
+            except ERRORS:
+                st.error("Could not prepare the withdrawal file.")
+        if "mvp41_withdrawal_download" in state:
+            st.download_button("Download encrypted withdrawal file", state.mvp41_withdrawal_download,
+                               "synthetic-withdrawals.mvp41withdrawals", mime="application/octet-stream")
+
         upload = st.file_uploader("Encrypted workspace backup", type=["mvp41backup"], key="mvp41_backup_upload")
         if upload is None:
             state.pop("mvp41_restore_preview", None)
+            state.pop("mvp41_applied_checkpoint", None)
             return
         blob = upload.getvalue()
         preview = state.get("mvp41_restore_preview")
@@ -124,6 +211,7 @@ def render_workspace_backup(store: EncryptedMemoryStore, relationship_id: str) -
             inspect = st.form_submit_button("Inspect workspace backup")
         if inspect:
             state.pop("mvp41_restore_preview", None)
+            state.pop("mvp41_applied_checkpoint", None)
             try:
                 image = unlock_workspace_backup(blob, password)
                 counts = inspect_workspace_backup(image, relationship_id)
@@ -135,14 +223,34 @@ def render_workspace_backup(store: EncryptedMemoryStore, relationship_id: str) -
         if preview is not None:
             _, image, counts = preview
             st.table([{"Data": table, "Records": count} for table, count in counts.items()])
-            st.caption("Restore requires a workspace without existing history. Apply the latest "
-                       "transferred withdrawals to this workspace before restoring an older backup.")
-            reviewed_withdrawals = st.checkbox("I checked for later withdrawals and applied any available updates")
-            if st.button("Restore reviewed backup", disabled=not reviewed_withdrawals) and reviewed_withdrawals:
+            st.caption("Select the latest separate withdrawal file from the backup source, even if it has zero IDs.")
+            withdrawal_file = st.file_uploader("Encrypted withdrawal file", type=["mvp41withdrawals"],
+                                               key="mvp41_withdrawal_upload")
+            withdrawal_blob = withdrawal_file.getvalue() if withdrawal_file is not None else None
+            applied = state.get("mvp41_applied_checkpoint")
+            if applied is not None and (applied[0], applied[1]) != (blob, withdrawal_blob):
+                state.pop("mvp41_applied_checkpoint", None)
+            if withdrawal_blob is not None:
+                with st.form("mvp41_apply_checkpoint", clear_on_submit=True):
+                    secret = st.text_input("Withdrawal passphrase for restore", type="password")
+                    apply = st.form_submit_button("Verify and apply withdrawal file")
+                if apply:
+                    state.pop("mvp41_applied_checkpoint", None)
+                    try:
+                        checkpoint = unlock_withdrawal_checkpoint(withdrawal_blob, secret)
+                        apply_backup_withdrawals(image, store, relationship_id, checkpoint)
+                    except ERRORS:
+                        st.error("Could not verify or apply this withdrawal file.")
+                    else:
+                        state.mvp41_applied_checkpoint = (blob, withdrawal_blob, checkpoint)
+                        st.success(f"Applied {len(checkpoint.memory_ids)} withdrawal or deletion IDs.")
+            applied = state.get("mvp41_applied_checkpoint")
+            if st.button("Restore reviewed backup", disabled=applied is None) and applied is not None:
                 try:
-                    restore_workspace_backup(image, store, relationship_id)
+                    restore_workspace_backup(image, store, relationship_id, checkpoint=applied[2])
                 except ERRORS:
                     st.error("Restore failed. The destination was kept.")
                 else:
                     state.pop("mvp41_restore_preview", None)
+                    state.pop("mvp41_applied_checkpoint", None)
                     st.success("Workspace restored.")
