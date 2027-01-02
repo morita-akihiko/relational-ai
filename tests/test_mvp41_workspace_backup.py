@@ -73,6 +73,7 @@ class SyntheticWorkspaceBackupTest(unittest.TestCase):
             next(b for b in app.button if b.label == "Verify and apply withdrawal file").click().run()
             next(b for b in app.button if b.label == "Restore reviewed backup").click().run()
             self.assertFalse(app.exception)
+            self.assertTrue(any("Latest version cannot be verified" in c.value for c in app.caption))
             self.assertEqual({r.proposal for r in store.list_memory(self.relationship)},
                              {self.active, self.revoked, self.deleted})
 
@@ -113,6 +114,7 @@ class SyntheticWorkspaceBackupTest(unittest.TestCase):
 
         empty = self.open_store("empty.sqlite3")
         empty.apply_transferred_withdrawals(self.relationship, (self.revoked.memory_id,))
+        apply_backup_withdrawals(image, empty, self.relationship, checkpoint)
         original = empty.path.read_bytes()
         failing_cipher = Mock(wraps=empty._cipher)
         failing_cipher.encrypt.side_effect = OSError("simulated commit failure")
@@ -140,3 +142,32 @@ class SyntheticWorkspaceBackupTest(unittest.TestCase):
         damaged = self.withdrawals[:-1] + bytes([self.withdrawals[-1] ^ 1])
         with self.assertRaises(ValueError):
             unlock_withdrawal_checkpoint(damaged, "synthetic withdrawal secret")
+
+    def test_checkpoint_versions_survive_restart_and_old_files_cannot_replace_newer_ones(self):
+        from dataclasses import replace
+
+        secret = "synthetic withdrawal secret"
+        old = unlock_withdrawal_checkpoint(self.withdrawals, secret)
+        self.source.delete(self.relationship, self.deleted.memory_id, expected_version=1)
+        reopened_source = EncryptedMemoryStore(self.source.path, "synthetic storage secret")
+        latest = unlock_withdrawal_checkpoint(
+            create_withdrawal_checkpoint(reopened_source, self.relationship, secret), secret,
+        )
+        self.assertEqual((old.version, latest.version), (1, 2))
+        self.assertLessEqual(old.issued_at, latest.issued_at)
+        self.assertEqual(latest.issued_at.utcoffset().total_seconds(), 0)
+        target = self.open_store("version-check.sqlite3")
+        image = unlock_workspace_backup(self.backup, "synthetic backup secret")
+        apply_backup_withdrawals(image, target, self.relationship, latest)
+
+        reopened = EncryptedMemoryStore(target.path, "synthetic storage secret")
+        data_before = reopened.path.read_bytes()
+        with self.assertRaisesRegex(ValueError, "Older or conflicting"):
+            apply_backup_withdrawals(image, reopened, self.relationship, old)
+        with self.assertRaisesRegex(ValueError, "Older or conflicting"):
+            apply_backup_withdrawals(image, reopened, self.relationship,
+                                     replace(latest, memory_ids=frozenset()))
+        self.assertEqual(reopened.path.read_bytes(), data_before)
+        apply_backup_withdrawals(image, reopened, self.relationship, latest)
+        restore_workspace_backup(image, reopened, self.relationship, checkpoint=latest)
+        self.assertNotIn(self.deleted, [record.proposal for record in reopened.list_memory(self.relationship)])
