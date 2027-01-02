@@ -196,3 +196,25 @@ exclusion at the exact expiry time. The test inspects the on-disk container
 for the absence of synthetic metadata and verifies that a stale import stays
 blocked after applying a withdrawal and reopening the database. This feature
 is for synthetic data only.
+
+## Read-only migration of legacy synthetic SQLite
+
+Unlock a fresh sealed workspace and expand **Migrate a legacy synthetic SQLite
+workspace** if a legacy file is present in the same application directory.
+Select `encrypted-history.sqlite3` (enter its legacy storage passphrase) or
+`history.sqlite3` (leave the legacy passphrase blank). Confirm that the source
+contains only synthetic data and click **Migrate legacy workspace**.
+
+Migration supports the previous MVP4.1 schema version 2 workspaces. It copies
+one complete relationship, including revisions, original source references,
+scope, expiry, governance events, use references and withdrawal/deletion
+state. The old file is opened read-only. The destination must be empty apart
+from its initial relationship and can be migrated once; there is no merge
+into existing destination history. The copy is committed as one encrypted
+transaction. If a passphrase, validation or final commit fails, the original
+file is preserved and an empty destination can be retried. Any legacy files
+remain on disk under the user's control.
+
+141 tests passed, including explicit UI confirmation, preservation of source,
+scope, expiry and both withdrawal forms, and a simulated failure sealing the
+destination that leaves both database files unchanged before retry.
