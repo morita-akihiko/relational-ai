@@ -427,7 +427,7 @@ def _read_backup(image: WorkspaceBackup, relationship_id: str):
         expected = {"relationships", *TABLES}
         tables = {row[0] for row in source.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         if (source.execute("PRAGMA user_version").fetchone()[0] != STORAGE_SCHEMA_VERSION
-                or tables - {"legacy_migration", VERSION_TABLE, BACKUP_VERSION_TABLE, ZIP_HISTORY_TABLE} != expected):
+                or tables - {"legacy_migration", VERSION_TABLE, BACKUP_VERSION_TABLE, ZIP_HISTORY_TABLE, "windows_owner"} != expected):
             raise ValueError("Unsupported backup schema.")
         relationships = source.execute("SELECT * FROM relationships").fetchall()
         if len(relationships) != 1 or relationships[0]["relationship_id"] != relationship_id:
