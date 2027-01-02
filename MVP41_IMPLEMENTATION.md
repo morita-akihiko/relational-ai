@@ -239,3 +239,30 @@ outside this action, and file deletion does not promise forensic erasure.
 142 tests passed. Synthetic UI tests verify retention before approval and
 deletion after approval; a changed scope with equal row counts blocks deletion
 even after a previously successful comparison.
+
+## Encrypted workspace backup and restore
+
+Open **Back up and restore synthetic workspace**, enter a backup passphrase,
+and prepare and download the `.mvp41backup` file. It contains the complete
+SQLite image at the time of backup, including revisions, provenance and
+withdrawal/deletion state. It uses authenticated encryption and a separate
+passphrase from storage. The backup is subject to the 1 MiB image limit of
+the shared encryption envelope.
+
+On the destination, unlock or create a synthetic workspace. If a newer
+withdrawal/deletion transfer exists, apply it in **Transfer approved synthetic
+memory** before restoring. Then inspect the backup with its passphrase, verify
+the counts, confirm that later withdrawal information was reviewed and applied,
+and click **Restore reviewed backup**.
+
+Restore accepts a destination with no existing memory, events, or use records.
+It preserves destination deletion/withdrawal markers and excludes their
+associated backup revisions, events and uses. Existing history blocks the
+operation. Validation, copying and persistence leave the destination unchanged
+if restore fails. A new offline destination cannot discover withdrawals made
+after the backup unless it receives a newer update. Keep the latest encrypted
+withdrawal transfer separately from older backups.
+
+145 tests passed with synthetic data, including incorrect passphrases and
+tampering, preservation of existing history, rollback after a simulated seal
+failure, and filtering older backup records after applying newer withdrawals.
