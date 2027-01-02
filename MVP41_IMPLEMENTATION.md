@@ -350,3 +350,24 @@ backup IDs.
 150 tests passed using fictional data, including a later withdrawal file
 that is accepted for its original backup, rejected for a second backup from
 the same workspace, and suppresses a deleted memory when restoring.
+
+## Download a backup with its first withdrawal file
+
+Enter a backup passphrase and an initial withdrawal file passphrase under
+**Back up and restore synthetic workspace**. Choose **Prepare backup and
+initial withdrawal file**, then **Download backup and withdrawal ZIP**.
+The archive holds the individually encrypted `.mvp41backup` and
+`.mvp41withdrawals` files with the same authenticated backup ID. The backup
+and the initial list are captured in one transaction, including a valid
+empty list when no IDs have been withdrawn. A preparation failure rolls back
+both version counters.
+
+Extract the two files before loading them into the existing restore flow.
+To issue a later withdrawal file, select the original backup under **Target
+backup for withdrawal export** and use **Prepare encrypted withdrawal file**.
+This produces a new withdrawal file only, for the same backup ID. Keep the
+latest withdrawal file for that backup.
+
+152 tests passed using synthetic data, including the paired export screen,
+matching IDs, standalone later issuance and restore, and rollback of a
+failed pair preparation.
