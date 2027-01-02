@@ -393,3 +393,21 @@ withdrawal file. The individual-file restore workflow remains available.
 and mismatched ZIP members and a direct ZIP restore with a later withdrawal
 file. A separate test restores the verified bundle using only its initial
 withdrawal file.
+
+## Issue later withdrawals directly from the original ZIP
+
+Under **Target backup or ZIP for withdrawal export**, select the original ZIP.
+Provide the backup passphrase and bundled withdrawal passphrase for the ZIP,
+plus the passphrase for the new withdrawal file. **Prepare encrypted withdrawal
+file** authenticates both ZIP members, checks their workspace and backup IDs,
+and issues a separate checkpoint for the same backup. Missing, modified, or
+mismatched members block issuance. The new version must follow the bundled
+version and preserve its withdrawal IDs. A standalone encrypted backup can
+still be selected instead.
+
+At restore, select the original ZIP and authenticate its two members. Then
+load the newly issued file under **Later encrypted withdrawal file (optional)**
+and verify and apply it before restoring.
+
+155 tests passed using synthetic data, including rejection of bad ZIP members
+before issuing a withdrawal, and issuance and restore against the same original ZIP.
