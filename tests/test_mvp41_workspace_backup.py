@@ -25,7 +25,12 @@ class SyntheticWorkspaceBackupTest(unittest.TestCase):
         self.revoked = self.save(self.source, "withdrawn-id")
         self.deleted = self.save(self.source, "deleted-id")
         self.backup = create_workspace_backup(self.source, "synthetic backup secret")
-        self.withdrawals = create_withdrawal_checkpoint(self.source, self.relationship, "synthetic withdrawal secret")
+        self.withdrawals = self.issue_withdrawals(self.source, self.backup)
+
+    def issue_withdrawals(self, store, backup, secret="synthetic withdrawal secret"):
+        return create_withdrawal_checkpoint(
+            store, self.relationship, secret, backup=unlock_workspace_backup(backup, "synthetic backup secret"),
+        )
 
     def open_store(self, name):
         store = EncryptedMemoryStore(self.home / name, "synthetic storage secret")
@@ -44,7 +49,7 @@ class SyntheticWorkspaceBackupTest(unittest.TestCase):
         uploads = {"mvp41_backup_upload": self.backup}
         later_backup = create_workspace_backup(self.source, "synthetic backup secret")
         foreign = self.open_store("foreign-ui.sqlite3")
-        foreign_file = create_withdrawal_checkpoint(foreign, self.relationship, "synthetic withdrawal secret")
+        foreign_file = self.issue_withdrawals(foreign, create_workspace_backup(foreign, "synthetic backup secret"))
         with (patch.dict(os.environ, settings),
               patch("pathlib.Path.home", return_value=self.home),
               patch("streamlit.get_option", return_value="127.0.0.1"),
@@ -75,6 +80,7 @@ class SyntheticWorkspaceBackupTest(unittest.TestCase):
                 next(b for b in app.button if b.label == "Verify and apply withdrawal file").click().run()
 
             verify_withdrawals()
+            self.assertTrue(any("Different backup ID" in e.value for e in app.error))
             self.assertTrue(any("predates the backup" in e.value for e in app.error))
             self.assertTrue(next(b for b in app.button if b.label == "Restore reviewed backup").disabled)
             uploads["mvp41_withdrawal_upload"] = foreign_file
@@ -108,7 +114,7 @@ class SyntheticWorkspaceBackupTest(unittest.TestCase):
         self.source.revoke(self.relationship, self.revoked.memory_id, expected_version=1,
                            retain_history=True, source_session_id="synthetic-withdrawal")
         self.source.delete(self.relationship, self.deleted.memory_id, expected_version=1)
-        current = create_withdrawal_checkpoint(self.source, self.relationship, "synthetic withdrawal secret")
+        current = self.issue_withdrawals(self.source, self.backup)
         checkpoint = unlock_withdrawal_checkpoint(current, "synthetic withdrawal secret")
         self.assertEqual(checkpoint.memory_ids, {self.revoked.memory_id, self.deleted.memory_id})
         target = self.open_store("destination.sqlite3")
@@ -154,7 +160,8 @@ class SyntheticWorkspaceBackupTest(unittest.TestCase):
 
     def test_unrelated_or_incomplete_checkpoint_is_rejected(self):
         foreign = self.open_store("foreign.sqlite3")
-        unrelated = create_withdrawal_checkpoint(foreign, self.relationship, "other secret")
+        unrelated = self.issue_withdrawals(foreign, create_workspace_backup(foreign, "synthetic backup secret"),
+                                           "other secret")
         target = self.open_store("fresh.sqlite3")
         image = unlock_workspace_backup(self.backup, "synthetic backup secret")
         with self.assertRaises(ValueError):
@@ -178,7 +185,7 @@ class SyntheticWorkspaceBackupTest(unittest.TestCase):
         self.source.delete(self.relationship, self.deleted.memory_id, expected_version=1)
         reopened_source = EncryptedMemoryStore(self.source.path, "synthetic storage secret")
         latest = unlock_withdrawal_checkpoint(
-            create_withdrawal_checkpoint(reopened_source, self.relationship, secret), secret,
+            self.issue_withdrawals(reopened_source, self.backup, secret), secret,
         )
         self.assertEqual((old.version, latest.version), (1, 2))
         self.assertLessEqual(old.issued_at, latest.issued_at)
@@ -207,7 +214,10 @@ class SyntheticWorkspaceBackupTest(unittest.TestCase):
                                          "synthetic backup secret")
         self.assertEqual((first.version, latest.version), (1, 2))
         self.assertLess(first.created_at, latest.created_at)
-        checkpoint = unlock_withdrawal_checkpoint(self.withdrawals, "synthetic withdrawal secret")
+        from dataclasses import replace
+
+        original_checkpoint = unlock_withdrawal_checkpoint(self.withdrawals, "synthetic withdrawal secret")
+        checkpoint = replace(original_checkpoint, backup_id=latest.backup_id)
         target = self.open_store("dated-destination.sqlite3")
         before = target.path.read_bytes()
         with self.assertRaisesRegex(ValueError, "predates"):
@@ -231,3 +241,25 @@ class SyntheticWorkspaceBackupTest(unittest.TestCase):
                 unlock_withdrawal_checkpoint(self.withdrawals, "synthetic withdrawal secret"),
             )
         self.assertEqual(target.list_memory(self.relationship), [])
+
+
+    def test_later_withdrawals_for_one_backup_cannot_restore_another_backup_from_same_source(self):
+        second_file = create_workspace_backup(self.source, "synthetic backup secret")
+        first = unlock_workspace_backup(self.backup, "synthetic backup secret")
+        second = unlock_workspace_backup(second_file, "synthetic backup secret")
+        self.assertNotEqual(first.backup_id, second.backup_id)
+        self.source.delete(self.relationship, self.deleted.memory_id, expected_version=1)
+        checkpoint = unlock_withdrawal_checkpoint(self.issue_withdrawals(self.source, self.backup),
+                                                   "synthetic withdrawal secret")
+        self.assertEqual(checkpoint.backup_id, first.backup_id)
+        self.assertGreaterEqual(checkpoint.issued_at, second.created_at)
+        target = self.open_store("matched-backup.sqlite3")
+        before = target.path.read_bytes()
+        with self.assertRaisesRegex(ValueError, "different backup ID"):
+            apply_backup_withdrawals(second, target, self.relationship, checkpoint)
+        self.assertEqual(target.path.read_bytes(), before)
+        apply_backup_withdrawals(first, target, self.relationship, checkpoint)
+        with self.assertRaisesRegex(ValueError, "different backup ID"):
+            restore_workspace_backup(second, target, self.relationship, checkpoint=checkpoint)
+        restore_workspace_backup(first, target, self.relationship, checkpoint=checkpoint)
+        self.assertNotIn(self.deleted, [row.proposal for row in target.list_memory(self.relationship)])
