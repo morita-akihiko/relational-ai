@@ -453,3 +453,21 @@ withdrawal file** option still supports replacing the bundled file manually.
 157 tests passed using synthetic data. The direct-refresh UI test verifies
 rejection of invalid ZIPs without changing stored version state, identical
 backup bytes and ID, and restore from the refreshed ZIP alone.
+
+## Review ZIP withdrawal changes before authorizing
+
+Choose **Preview ZIP update** after selecting the ZIP and entering the
+passphrases. Both update sources show the backup ID, current withdrawal version,
+planned version, and the exact additional withdrawal/deletion IDs. A preview
+does not issue a version or create a ZIP. If there are no new IDs, the version
+is unchanged and no approval action is offered.
+
+For a nonempty change, re-enter the passphrases and select **Approve and prepare
+updated ZIP**. The app revalidates the inputs and compares the approved list
+and version with the current state in the issuance transaction. If the list
+or planned version has changed, preview again before approving. Existing backup
+bytes are preserved and the previous ZIP remains available.
+
+158 synthetic tests passed, including preview without issuance, explicit
+approval in both update paths, and unchanged stored state after a no-op
+or a stale approval.
