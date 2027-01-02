@@ -9,6 +9,8 @@ import streamlit as st
 from implementation.memory_governance import MemoryGovernance
 from implementation.mvp41_encrypted_store import EncryptedMemoryStore
 from implementation.mvp41_dialogue import render_dialogue
+from implementation.mvp41_session_lock import render_session_lock, start_unlocked_session
+from implementation.mvp41_windows_auth import WindowsAuthenticationError, confirm_windows_owner
 from implementation.mvp41_legacy_migration import (
     LEGACY_FILENAMES, compare_legacy_synthetic_store, delete_verified_legacy_store,
     migrate_legacy_synthetic_store,
@@ -24,10 +26,11 @@ from mvp41_workspace_backup import render_workspace_backup
 SYNTHETIC_RELATIONSHIP_ID = "mvp41-local-synthetic"
 
 
-def open_synthetic_store(passphrase: str) -> EncryptedMemoryStore:
+def open_synthetic_store(passphrase: str, owner_sid: str) -> EncryptedMemoryStore:
     directory = Path.home() / ".relational-ai-mvp41-synthetic"
     directory.mkdir(mode=0o700, exist_ok=True)
     store = EncryptedMemoryStore(directory / "sealed-history.sqlite3", passphrase)
+    store.bind_windows_owner(owner_sid)
     if store.get_relationship(SYNTHETIC_RELATIONSHIP_ID) is None:
         try:
             store.create_relationship(Relationship(relationship_id=SYNTHETIC_RELATIONSHIP_ID))
@@ -45,6 +48,28 @@ def main() -> None:
         return
     st.caption("Synthetic data only. Memory and metadata are encrypted on this PC.")
     state = st.session_state
+    if "mvp41_workspace" not in state:
+        with st.form("mvp41_unlock_storage", clear_on_submit=True):
+            st.caption("Unlock opens a Windows desktop credential prompt. "
+                       "Use the Windows account running this app.")
+            passphrase = st.text_input("Storage passphrase", type="password")
+            unlock = st.form_submit_button("Unlock synthetic memory")
+        if not unlock:
+            return
+        try:
+            owner_sid = confirm_windows_owner()
+            store = open_synthetic_store(passphrase, owner_sid)
+        except WindowsAuthenticationError as exc:
+            st.error(str(exc))
+            return
+        except ERRORS:
+            st.error("Synthetic history storage could not be unlocked for this account.")
+            return
+        start_unlocked_session(store)
+        st.rerun()
+
+    render_session_lock()
+
     use_model = False
     if os.getenv("MVP41_ENABLE_LLM") == "1":
         use_model = st.checkbox("Send synthetic dialogue turns to the configured OpenAI model")
@@ -52,20 +77,6 @@ def main() -> None:
 
     def count_api_attempt() -> None:
         state.mvp41_api_attempts = state.get("mvp41_api_attempts", 0) + 1
-
-    if "mvp41_workspace" not in state:
-        with st.form("mvp41_unlock_storage", clear_on_submit=True):
-            passphrase = st.text_input("Storage passphrase", type="password")
-            unlock = st.form_submit_button("Unlock synthetic memory")
-        if not unlock:
-            return
-        try:
-            state.mvp41_workspace = open_synthetic_store(passphrase)
-        except ERRORS:
-            st.error("Synthetic history storage is unavailable.")
-            return
-        state.mvp41_turns = []
-        st.rerun()
 
     store = state.mvp41_workspace
     legacy_files = [
