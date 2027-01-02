@@ -411,3 +411,23 @@ and verify and apply it before restoring.
 
 155 tests passed using synthetic data, including rejection of bad ZIP members
 before issuing a withdrawal, and issuance and restore against the same original ZIP.
+
+## Replace withdrawals in an existing ZIP
+
+Open **Update the withdrawal file inside a backup ZIP**. Select the existing
+ZIP and a newer standalone withdrawal file for the same backup. Enter the
+backup passphrase, current bundled withdrawal passphrase, and newer file's
+passphrase. **Prepare updated ZIP** authenticates all three files and checks
+workspace, backup ID, version, issue time and cumulative withdrawal IDs. An
+equal or lower withdrawal version and a file for another backup are rejected.
+
+**Download updated ZIP** saves a new ZIP. Its backup member is byte-for-byte
+identical to the original encrypted backup. Its withdrawal member is the
+newer encrypted file as supplied. The originals are not edited. To restore,
+select the updated ZIP and use the original backup passphrase and the newer
+withdrawal file's passphrase. Apply its bundled withdrawals and restore; a
+separate withdrawal upload is unnecessary for that version.
+
+156 tests passed using synthetic data, including ID mismatch, same-version
+and downgrade rejection, byte-for-byte preservation of the encrypted backup,
+and restore from the updated ZIP alone with a deleted memory excluded.
