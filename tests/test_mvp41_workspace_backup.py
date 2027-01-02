@@ -10,6 +10,7 @@ from streamlit.testing.v1 import AppTest
 
 from implementation.memory_store import StaleRevisionError
 from implementation.mvp41_encrypted_store import EncryptedMemoryStore
+from implementation.mvp41_zip_history import read_zip_history
 from implementation.relational_history import MemoryCategory, MemoryProposal, MemoryScope, Relationship
 from mvp41_workspace_backup import (
     BACKUP_FILENAME, WITHDRAWALS_FILENAME, apply_backup_withdrawals,
@@ -531,7 +532,11 @@ class SyntheticWorkspaceBackupTest(unittest.TestCase):
             self.assertNotIn("mvp41_updated_bundle", app.session_state)
             prepare(later, later_secret)
             self.assertNotIn("mvp41_updated_bundle", app.session_state)
+            self.assertTrue(any("No approved ZIP updates" in c.value for c in app.caption))
             prepare(later, later_secret, "Approve and prepare updated ZIP")
+            history = app.table[0].value.to_dict(orient="records")
+            self.assertEqual(len(history), 1)
+            self.assertEqual(history[0]["Added withdrawal or deletion IDs"], self.deleted.memory_id)
             self.assertFalse(app.exception)
             self.assertTrue(any("Updated ZIP prepared" in ok.value for ok in app.success))
             updated = app.session_state.mvp41_updated_bundle[1]
@@ -542,7 +547,7 @@ class SyntheticWorkspaceBackupTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "later withdrawal version"):
             update_workspace_bundle(updated, original_withdrawals, self.relationship,
                                     backup_passphrase=backup_secret, bundled_passphrase=later_secret,
-                                    later_passphrase=current_secret)
+                                    later_passphrase=current_secret, store=self.source)
 
         backup, checkpoint = unlock_workspace_bundle(updated, backup_secret, later_secret, self.relationship)
         target = self.open_store("updated-zip.sqlite3")
@@ -618,6 +623,20 @@ class SyntheticWorkspaceBackupTest(unittest.TestCase):
             self.assertTrue(any("Updated ZIP prepared" in ok.value for ok in app.success))
             updated = app.session_state.mvp41_updated_bundle[1]
 
+            initial_history = app.table[0].value.to_dict(orient="records")
+            self.assertEqual(len(initial_history), 1)
+            self.assertEqual(initial_history[0]["Backup ID"], backup.backup_id)
+            self.assertEqual(initial_history[0]["Previous version"], initial.version)
+            self.assertGreater(initial_history[0]["New version"], initial.version)
+            self.assertEqual(initial_history[0]["Added withdrawal or deletion IDs"], self.deleted.memory_id)
+            self.assertTrue(initial_history[0]["Updated (UTC)"].endswith("+00:00"))
+
+            reopened_app = AppTest.from_file("mvp41_app.py").run()
+            next(w for w in reopened_app.text_input if w.label == "Storage passphrase").set_value(
+                "synthetic storage secret")
+            next(b for b in reopened_app.button if b.label == "Unlock synthetic memory").click().run()
+            self.assertEqual(reopened_app.table[0].value.to_dict(orient="records"), initial_history)
+
         with ZipFile(io.BytesIO(updated)) as archive:
             self.assertEqual(archive.read(BACKUP_FILENAME), original_backup)
         restored_backup, latest = unlock_workspace_bundle(updated, backup_secret, withdrawal_secret,
@@ -642,6 +661,8 @@ class SyntheticWorkspaceBackupTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "No new withdrawal"):
             refresh_workspace_bundle(bundle, self.source, self.relationship, reviewed=preview, **options)
         self.assertEqual(self.source.path.read_bytes(), baseline)
+        with self.source._transaction() as db:
+            self.assertEqual(read_zip_history(db), [])
         self.source.delete(self.relationship, self.deleted.memory_id, expected_version=1)
         preview = preview_workspace_bundle_update(bundle, self.source, self.relationship, **options)
         self.source.delete(self.relationship, self.revoked.memory_id, expected_version=1)
