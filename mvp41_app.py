@@ -18,6 +18,7 @@ from implementation.relational_history import Relationship
 from mvp4_app import ERRORS, memory_panel
 from mvp41_memory_transfer import render_memory_transfer
 from mvp41_synthetic_import import review_synthetic_import
+from mvp41_workspace_backup import render_workspace_backup
 
 
 SYNTHETIC_RELATIONSHIP_ID = "mvp41-local-synthetic"
@@ -137,6 +138,7 @@ def main() -> None:
         governance = MemoryGovernance(store, SYNTHETIC_RELATIONSHIP_ID)
         review_synthetic_import(governance)
         render_memory_transfer(store, governance)
+        render_workspace_backup(store, SYNTHETIC_RELATIONSHIP_ID)
     except ERRORS:
         st.error("Synthetic history is unavailable.")
         return
