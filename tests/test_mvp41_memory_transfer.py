@@ -13,6 +13,7 @@ from implementation.memory_store import MemoryStore, StaleRevisionError
 from implementation.relational_history import (
     MemoryCategory, MemoryProposal, MemoryScope, MemoryStatus, Relationship, utc_now,
 )
+from implementation.mvp41_transfer_encryption import decrypt_transfer, encrypt_transfer
 from mvp41_memory_transfer import export_synthetic_memory, parse_transfer
 
 
@@ -29,7 +30,7 @@ class SyntheticTransferTest(unittest.TestCase):
         self.source.confirm("source", self.proposal, confirmed=True)
 
     def test_approval_on_another_store_preserves_source_scope_and_expiry(self):
-        raw = export_synthetic_memory(self.source, "source")
+        raw = encrypt_transfer(export_synthetic_memory(self.source, "source"), "fictional passphrase")
         settings = {"MVP41_LOCAL_SYNTHETIC": "1", "MVP41_ENABLE_LLM": "0"}
         with (patch.dict(os.environ, settings),
               patch("pathlib.Path.home", return_value=self.home),
@@ -40,10 +41,23 @@ class SyntheticTransferTest(unittest.TestCase):
             store = app.session_state.mvp41_workspace
             relationship = store.list_relationships()[0].relationship_id
             self.assertEqual(store.list_memory(relationship), [])
+            def decrypt_from_screen(secret):
+                next(w for w in app.text_input if w.label == "Import passphrase").set_value(secret)
+                next(b for b in app.button if b.label == "Decrypt transfer").click().run()
+
+            decrypt_from_screen("wrong passphrase")
+            self.assertTrue(app.error)
+            self.assertFalse(any(b.label == "Approve transferred memory" for b in app.button))
+            self.assertEqual(store.list_memory(relationship), [])
+            decrypt_from_screen("fictional passphrase")
             displayed = [item.value for item in app.text]
             self.assertIn("Source: synthetic-lighthouse-01 · source revision 1", displayed)
             self.assertIn("Scope: project · lighthouse", displayed)
             self.assertIn(f"Expires: {self.proposal.expires_at}", displayed)
+            decrypt_from_screen("wrong passphrase")
+            self.assertFalse(any(b.label == "Approve transferred memory" for b in app.button))
+            self.assertEqual(store.list_memory(relationship), [])
+            decrypt_from_screen("fictional passphrase")
             next(b for b in app.button if b.label == "Approve transferred memory").click().run()
             self.assertFalse(app.exception)
             saved = store.list_memory(relationship)[0].proposal
@@ -65,10 +79,14 @@ class SyntheticTransferTest(unittest.TestCase):
                 destination = MemoryStore(self.home / f"destination-{already_imported}.sqlite3")
                 destination.create_relationship(Relationship("destination"))
                 governance = MemoryGovernance(destination, "destination")
-                candidates, _ = parse_transfer(old, "destination")
+                encrypted_old = encrypt_transfer(old, "fictional passphrase")
+                encrypted_current = encrypt_transfer(current, "fictional passphrase")
+                candidates, _ = parse_transfer(decrypt_transfer(encrypted_old, "fictional passphrase"),
+                                               "destination")
                 if already_imported:
                     governance.confirm(candidates[0].proposal, confirmed=True)
-                items, blocked = parse_transfer(current, "destination")
+                items, blocked = parse_transfer(decrypt_transfer(encrypted_current, "fictional passphrase"),
+                                                "destination")
                 self.assertEqual(items, ())
                 self.assertEqual(blocked, (memory_id,))
                 destination.apply_transferred_withdrawals("destination", blocked)
@@ -85,3 +103,12 @@ class SyntheticTransferTest(unittest.TestCase):
         data = export_synthetic_memory(self.source, "source")
         self.assertNotIn(self.proposal.content.encode(), data)
         self.assertEqual(parse_transfer(data, "destination"), ((), (self.proposal.memory_id,)))
+
+    def test_modified_or_plaintext_file_is_rejected(self):
+        plain = export_synthetic_memory(self.source, "source")
+        encrypted = encrypt_transfer(plain, "fictional passphrase")
+        self.assertNotIn(self.proposal.content.encode(), encrypted)
+        self.assertNotEqual(encrypted, encrypt_transfer(plain, "fictional passphrase"))
+        for damaged in (plain, encrypted[:-1], encrypted[:-1] + bytes([encrypted[-1] ^ 1])):
+            with self.assertRaises(ValueError):
+                decrypt_transfer(damaged, "fictional passphrase")
