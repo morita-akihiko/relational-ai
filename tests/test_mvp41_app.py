@@ -9,6 +9,8 @@ from streamlit.testing.v1 import AppTest
 
 class InteractiveContinuityAppTest(unittest.TestCase):
     def setUp(self):
+        self.enterContext(patch("implementation.mvp41_windows_auth.confirm_windows_owner",
+                                return_value="S-1-5-21-1000"))
         self.synthetic_home = Path(self.enterContext(TemporaryDirectory()))
         self.enterContext(patch("pathlib.Path.home", return_value=self.synthetic_home))
 
@@ -210,3 +212,64 @@ class InteractiveContinuityAppTest(unittest.TestCase):
         payload.update(synthetic=True, items=[item, item])
         with self.assertRaises(ValueError):
             parse_synthetic_file(json.dumps(payload).encode())
+
+    def test_windows_denial_never_opens_even_a_new_store(self):
+        from implementation.mvp41_windows_auth import WindowsAuthenticationError
+
+        with (patch.dict(os.environ, {"MVP41_LOCAL_SYNTHETIC": "1"}),
+              patch("streamlit.get_option", return_value="127.0.0.1"),
+              patch("implementation.mvp41_windows_auth.confirm_windows_owner",
+                    side_effect=WindowsAuthenticationError("Windows verification was cancelled."))):
+            app = self.open_app()
+            self.assertTrue(app.error)
+            self.assertNotIn("mvp41_workspace", app.session_state)
+            self.assertFalse(app.chat_input)
+            self.assertFalse((self.synthetic_home / ".relational-ai-mvp41-synthetic").exists())
+
+    def test_manual_lock_drops_decrypted_state_and_requires_another_windows_check(self):
+        settings = {"MVP41_LOCAL_SYNTHETIC": "1", "MVP41_ENABLE_LLM": "0"}
+        with (patch.dict(os.environ, settings),
+              patch("streamlit.get_option", return_value="127.0.0.1"),
+              patch("implementation.mvp41_windows_auth.confirm_windows_owner",
+                    return_value="S-1-5-21-1000") as authenticate):
+            app = self.open_app()
+            app.chat_input[0].set_value("An imaginary decision.").run()
+            app.session_state.mvp41_restore_preview = ("synthetic preview",)
+            self.assertEqual(authenticate.call_count, 1)
+            next(b for b in app.button if b.label == "Lock workspace").click().run()
+            self.assertFalse(app.chat_input)
+            for key in ("mvp41_workspace", "mvp41_turns", "mvp41_controller", "mvp41_restore_preview"):
+                self.assertNotIn(key, app.session_state)
+            next(w for w in app.text_input if w.label == "Storage passphrase").set_value("synthetic-storage-secret")
+            next(b for b in app.button if b.label == "Unlock synthetic memory").click().run()
+            self.assertEqual(authenticate.call_count, 2)
+            self.assertEqual(app.session_state.mvp41_turns, [])
+
+    def test_idle_timeout_blocks_a_pending_turn(self):
+        from implementation.mvp41_session_lock import IDLE_SECONDS
+
+        settings = {"MVP41_LOCAL_SYNTHETIC": "1", "MVP41_ENABLE_LLM": "0"}
+        with (patch.dict(os.environ, settings),
+              patch("streamlit.get_option", return_value="127.0.0.1"),
+              patch("implementation.mvp41_session_lock.monotonic", return_value=10.0) as clock):
+            app = self.open_app()
+            app.chat_input[0].set_value("An imaginary decision.").run()
+            controller = app.session_state.mvp41_controller
+            clock.return_value += IDLE_SECONDS
+            app.chat_input[0].set_value("This pending turn must not be processed.").run()
+            self.assertFalse(app.exception)
+            self.assertFalse(app.chat_input)
+            self.assertNotIn("mvp41_workspace", app.session_state)
+            self.assertEqual(controller.session.goal.text, "An imaginary decision.")
+
+    def test_registered_store_rejects_a_different_verified_windows_account(self):
+        settings = {"MVP41_LOCAL_SYNTHETIC": "1", "MVP41_ENABLE_LLM": "0"}
+        with (patch.dict(os.environ, settings), patch("streamlit.get_option", return_value="127.0.0.1")):
+            first = self.open_app()
+            path = first.session_state.mvp41_workspace.path
+            original = path.read_bytes()
+            with patch("implementation.mvp41_windows_auth.confirm_windows_owner", return_value="S-1-5-21-2000"):
+                denied = self.open_app()
+            self.assertTrue(denied.error)
+            self.assertNotIn("mvp41_workspace", denied.session_state)
+            self.assertEqual(path.read_bytes(), original)
