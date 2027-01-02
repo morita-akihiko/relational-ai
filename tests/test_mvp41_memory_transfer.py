@@ -38,6 +38,8 @@ class SyntheticTransferTest(unittest.TestCase):
               patch("streamlit.file_uploader", side_effect=lambda *a, **kw:
                     io.BytesIO(raw) if kw.get("key") == "mvp41_transfer" else None)):
             app = AppTest.from_file("mvp41_app.py").run()
+            next(w for w in app.text_input if w.label == "Storage passphrase").set_value("synthetic-storage-secret")
+            next(b for b in app.button if b.label == "Unlock synthetic memory").click().run()
             store = app.session_state.mvp41_workspace
             relationship = store.list_relationships()[0].relationship_id
             self.assertEqual(store.list_memory(relationship), [])
