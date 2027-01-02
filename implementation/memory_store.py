@@ -165,11 +165,17 @@ class MemoryStore:
             row["constitution_version"], row["schema_version"],
         )
 
-    @staticmethod
-    def _record(row: sqlite3.Row) -> MemoryRecord:
+    def _encode_content(self, content: str, relationship_id: str, memory_id: str,
+                        version: int) -> str | bytes:
+        return content
+
+    def _decode_content(self, row: sqlite3.Row | dict) -> str:
+        return row["content"]
+
+    def _record(self, row: sqlite3.Row) -> MemoryRecord:
         proposal = MemoryProposal(
             relationship_id=row["relationship_id"], source_session_id=row["source_session_id"],
-            content=row["content"], category=MemoryCategory(row["category"]),
+            content=self._decode_content(row), category=MemoryCategory(row["category"]),
             scope=MemoryScope(row["scope"]), scope_id=row["scope_id"],
             expires_at=_parse(row["expires_at"]), memory_id=row["memory_id"],
         )
@@ -189,12 +195,12 @@ class MemoryStore:
             event.description, event.related_event_id, event.authority,
         ))
 
-    @classmethod
-    def _insert_record(cls, db: sqlite3.Connection, record: MemoryRecord) -> None:
+    def _insert_record(self, db: sqlite3.Connection, record: MemoryRecord) -> None:
         p = record.proposal
         db.execute("INSERT INTO memory_records VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", (
             p.relationship_id, p.memory_id, record.version, p.source_session_id, record.source_event_id,
-            p.content, p.category.value, p.scope.value, p.scope_id, record.status.value,
+            self._encode_content(p.content, p.relationship_id, p.memory_id, record.version),
+            p.category.value, p.scope.value, p.scope_id, record.status.value,
             _time(p.expires_at), _time(record.created_at), _time(record.confirmed_at),
             record.supersedes_version, record.source, record.constitution_version,
         ))
@@ -262,8 +268,15 @@ class MemoryStore:
             if not retain_history:
                 # Keep a content-free revision chain, but erase earlier text and
                 # any text-bearing use traces/descriptions of those revisions.
-                db.execute("UPDATE memory_records SET content=? WHERE relationship_id=? AND memory_id=? AND version<?",
-                           (REDACTED_CONTENT, relationship_id, proposal.memory_id, record.version))
+                previous_versions = db.execute(
+                    "SELECT version FROM memory_records WHERE relationship_id=? AND memory_id=? AND version<?",
+                    (relationship_id, proposal.memory_id, record.version),
+                ).fetchall()
+                db.executemany(
+                    "UPDATE memory_records SET content=? WHERE relationship_id=? AND memory_id=? AND version=?",
+                    [(self._encode_content(REDACTED_CONTENT, relationship_id, proposal.memory_id, row["version"]),
+                      relationship_id, proposal.memory_id, row["version"]) for row in previous_versions],
+                )
                 db.execute("DELETE FROM memory_uses WHERE relationship_id=? AND memory_id=? AND memory_version<?",
                            (relationship_id, proposal.memory_id, record.version))
                 db.execute("""UPDATE relational_events SET description=NULL WHERE relationship_id=? AND event_id IN (
@@ -400,6 +413,8 @@ class MemoryStore:
                     (relationship_id,))],
             }
 
+            for row in snapshot["memory_records"]:
+                row["content"] = self._decode_content(row)
             if include_tombstones:
                 snapshot["deleted_memory_ids"] = [row[0] for row in db.execute(
                     "SELECT memory_id FROM memory_tombstones WHERE relationship_id=? ORDER BY memory_id",
