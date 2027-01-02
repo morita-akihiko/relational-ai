@@ -290,3 +290,23 @@ elsewhere. Use the most recent authenticated file from the source.
 146 tests passed. Coverage includes missing, damaged, unrelated and incomplete
 withdrawal files, a wrong passphrase in the UI, an explicitly empty file,
 older backup filtering, and rollback with a simulated commit failure.
+
+## Versioned withdrawal files
+
+Withdrawal files now carry a UTC issue time and an increasing version for
+their source workspace. Issuance and application record the version inside the
+sealed database. A destination rejects a version lower than the one it has
+recorded, or a file with the same version but different authenticated contents.
+Reapplying the identical version is allowed. Restore also checks the version
+recorded in the backup itself, and rechecks the destination version in the
+restore transaction.
+
+Re-export unversioned withdrawal files with the updated source app. Older
+workspace backups can still be inspected and restored with a matching
+versioned withdrawal file. The screen displays the applied version and issue
+time and explicitly states that the latest version across offline devices is
+unknown. Timestamps are informative and do not override version ordering.
+
+147 tests passed with synthetic data, including rejection of an older version
+after reopening the destination, rejection of a conflicting same-version
+file, and non-restoration of a deleted memory from an older backup.
