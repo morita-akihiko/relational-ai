@@ -14,7 +14,7 @@ from implementation.relational_history import MemoryCategory, MemoryProposal, Me
 from mvp41_workspace_backup import (
     BACKUP_FILENAME, WITHDRAWALS_FILENAME, apply_backup_withdrawals,
     create_withdrawal_checkpoint, create_workspace_backup, create_workspace_backup_bundle,
-    restore_workspace_backup, unlock_withdrawal_checkpoint, unlock_workspace_backup,
+    restore_workspace_backup, unlock_withdrawal_checkpoint, unlock_workspace_backup, unlock_workspace_bundle,
 )
 
 
@@ -322,3 +322,85 @@ class SyntheticWorkspaceBackupTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             create_workspace_backup_bundle(self.source, self.relationship, "synthetic backup secret", "")
         self.assertEqual(self.source.path.read_bytes(), before)
+
+    def test_zip_restore_screen_checks_both_members_and_can_apply_later_file(self):
+        backup_secret, withdrawal_secret = "synthetic backup secret", "synthetic withdrawal secret"
+        bundle = create_workspace_backup_bundle(self.source, self.relationship, backup_secret, withdrawal_secret)
+        with ZipFile(io.BytesIO(bundle)) as archive:
+            raw_backup = archive.read(BACKUP_FILENAME)
+            raw_withdrawals = archive.read(WITHDRAWALS_FILENAME)
+        second = create_workspace_backup_bundle(self.source, self.relationship, backup_secret, withdrawal_secret)
+        with ZipFile(io.BytesIO(second)) as archive:
+            incompatible = archive.read(WITHDRAWALS_FILENAME)
+
+        def pack(withdrawals):
+            output = io.BytesIO()
+            with ZipFile(output, "w") as archive:
+                archive.writestr(BACKUP_FILENAME, raw_backup)
+                if withdrawals is not None:
+                    archive.writestr(WITHDRAWALS_FILENAME, withdrawals)
+            return output.getvalue()
+
+        self.source.delete(self.relationship, self.deleted.memory_id, expected_version=1)
+        later = self.issue_withdrawals(self.source, raw_backup)
+        uploads = {}
+        settings = {"MVP41_LOCAL_SYNTHETIC": "1", "MVP41_ENABLE_LLM": "0"}
+        with (patch.dict(os.environ, settings),
+              patch("pathlib.Path.home", return_value=self.home),
+              patch("streamlit.get_option", return_value="127.0.0.1"),
+              patch("streamlit.file_uploader", side_effect=lambda *a, **kw:
+                    io.BytesIO(uploads[kw["key"]]) if kw.get("key") in uploads else None)):
+            app = AppTest.from_file("mvp41_app.py").run()
+
+            def enter(label, value):
+                next(w for w in app.text_input if w.label == label).set_value(value)
+
+            def press(label):
+                next(b for b in app.button if b.label == label).click().run()
+
+            enter("Storage passphrase", "synthetic storage secret")
+            press("Unlock synthetic memory")
+            target = app.session_state.mvp41_workspace
+
+            def inspect(candidate):
+                uploads["mvp41_backup_upload"] = candidate
+                app.run()
+                enter("Backup passphrase for restore", backup_secret)
+                enter("Bundled withdrawal passphrase", withdrawal_secret)
+                press("Inspect workspace backup")
+
+            damaged = raw_withdrawals[:-1] + bytes([raw_withdrawals[-1] ^ 1])
+            for candidate, error in (
+                (pack(None), "exactly"),
+                (pack(damaged), "authenticated"),
+                (pack(incompatible), "different backup ID"),
+            ):
+                inspect(candidate)
+                self.assertTrue(any(error in e.value for e in app.error))
+                self.assertFalse(any(b.label == "Restore reviewed backup" for b in app.button))
+                self.assertEqual(target.list_memory(self.relationship), [])
+
+            inspect(bundle)
+            self.assertTrue(any("ZIP verified" in caption.value for caption in app.caption))
+            press("Apply bundled withdrawal file")
+            self.assertFalse(next(b for b in app.button if b.label == "Restore reviewed backup").disabled)
+
+            uploads["mvp41_withdrawal_upload"] = later
+            app.run()
+            self.assertTrue(next(b for b in app.button if b.label == "Restore reviewed backup").disabled)
+            enter("Withdrawal passphrase for restore", withdrawal_secret)
+            press("Verify and apply withdrawal file")
+            press("Restore reviewed backup")
+            self.assertFalse(app.exception)
+            self.assertEqual({record.proposal for record in target.list_memory(self.relationship)},
+                             {self.active, self.revoked})
+
+    def test_bundled_checkpoint_can_restore_without_separate_file(self):
+        secret = "synthetic secret"
+        bundle = create_workspace_backup_bundle(self.source, self.relationship, secret, secret)
+        backup, initial = unlock_workspace_bundle(bundle, secret, secret, self.relationship)
+        target = self.open_store("bundle-only.sqlite3")
+        apply_backup_withdrawals(backup, target, self.relationship, initial)
+        restore_workspace_backup(backup, target, self.relationship, checkpoint=initial)
+        self.assertEqual({r.proposal for r in target.list_memory(self.relationship)},
+                         {self.active, self.revoked, self.deleted})
