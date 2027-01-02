@@ -18,6 +18,9 @@ from implementation.mvp41_legacy_migration import TABLES
 from implementation.mvp41_transfer_encryption import (
     HEADER_BYTES, MAX_PAYLOAD_BYTES, TAG_BYTES, decrypt_transfer, encrypt_transfer,
 )
+from implementation.mvp41_zip_history import (
+    ZIP_HISTORY_TABLE, read_zip_history, record_zip_update, restore_zip_history,
+)
 from implementation.relational_history import require_id, utc_now
 from mvp4_app import ERRORS
 
@@ -349,6 +352,7 @@ def preview_workspace_bundle_update(blob: bytes, store: EncryptedMemoryStore, re
 
 def update_workspace_bundle(blob: bytes, later_blob: bytes, relationship_id: str, *,
                             backup_passphrase: str, bundled_passphrase: str, later_passphrase: str,
+                            store: EncryptedMemoryStore,
                             reviewed: BundleUpdatePreview | None = None) -> bytes:
     members = _read_workspace_bundle_members(blob)
     backup, current = _unlock_workspace_bundle_members(
@@ -356,7 +360,10 @@ def update_workspace_bundle(blob: bytes, later_blob: bytes, relationship_id: str
     )
     later = _validated_replacement(backup, current, later_blob, later_passphrase, relationship_id)
     _check_reviewed_update(current, later, reviewed)
-    return _pack_workspace_bundle(members[0], later_blob)
+    with store._transaction() as db:
+        updated = _pack_workspace_bundle(members[0], later_blob)
+        record_zip_update(db, reviewed.backup_id, reviewed.current_version, reviewed.next_version, reviewed.added_ids)
+    return updated
 
 
 def refresh_workspace_bundle(blob: bytes, store: EncryptedMemoryStore, relationship_id: str, *,
@@ -372,6 +379,7 @@ def refresh_workspace_bundle(blob: bytes, store: EncryptedMemoryStore, relations
         _check_reviewed_update(current, later, reviewed)
         sealed = _seal_withdrawal_checkpoint(db, later, bundled_passphrase)
         refreshed = _pack_workspace_bundle(members[0], sealed)
+        record_zip_update(db, reviewed.backup_id, reviewed.current_version, reviewed.next_version, reviewed.added_ids)
     return refreshed
 
 
@@ -419,7 +427,7 @@ def _read_backup(image: WorkspaceBackup, relationship_id: str):
         expected = {"relationships", *TABLES}
         tables = {row[0] for row in source.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         if (source.execute("PRAGMA user_version").fetchone()[0] != STORAGE_SCHEMA_VERSION
-                or tables - {"legacy_migration", VERSION_TABLE, BACKUP_VERSION_TABLE} != expected):
+                or tables - {"legacy_migration", VERSION_TABLE, BACKUP_VERSION_TABLE, ZIP_HISTORY_TABLE} != expected):
             raise ValueError("Unsupported backup schema.")
         relationships = source.execute("SELECT * FROM relationships").fetchall()
         if len(relationships) != 1 or relationships[0]["relationship_id"] != relationship_id:
@@ -486,6 +494,7 @@ def restore_workspace_backup(image: WorkspaceBackup, store: EncryptedMemoryStore
                 if table == "memory_records":
                     store._record(row)
                 target.execute(f"INSERT INTO {table} ({projection}) VALUES ({placeholders})", tuple(row))
+        restore_zip_history(source, target)
 
 
 def _is_workspace_zip(upload) -> bool:
@@ -557,7 +566,7 @@ def _render_workspace_bundle_update(store: EncryptedMemoryStore, relationship_id
                 else:
                     updated = update_workspace_bundle(
                         original_blob, replacement_blob, relationship_id, backup_passphrase=backup_secret,
-                        bundled_passphrase=current_secret, later_passphrase=later_secret, reviewed=pending[1],
+                        bundled_passphrase=current_secret, later_passphrase=later_secret, store=store, reviewed=pending[1],
                     )
             except ValueError as exc:
                 st.error(f"ZIP update blocked: {exc}")
@@ -573,6 +582,17 @@ def _render_workspace_bundle_update(store: EncryptedMemoryStore, relationship_id
 
 def render_workspace_backup(store: EncryptedMemoryStore, relationship_id: str) -> None:
     _render_workspace_bundle_update(store, relationship_id)
+    with st.expander("ZIP update history"):
+        with store._transaction() as db:
+            history = read_zip_history(db)
+        if history:
+            st.table([{
+                "Backup ID": row["backup_id"], "Updated (UTC)": row["updated_at"],
+                "Previous version": row["old_version"], "New version": row["new_version"],
+                "Added withdrawal or deletion IDs": ", ".join(json.loads(row["added_ids"])),
+            } for row in history])
+        else:
+            st.caption("No approved ZIP updates recorded.")
     state = st.session_state
     with st.expander("Back up and restore synthetic workspace"):
         with st.form("mvp41_prepare_backup", clear_on_submit=True):
