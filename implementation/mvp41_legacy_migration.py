@@ -1,6 +1,8 @@
 """Copy a local synthetic legacy SQLite workspace into an empty sealed store."""
 
-from contextlib import closing
+from contextlib import closing, contextmanager
+from dataclasses import dataclass
+from hashlib import sha256
 import json
 from pathlib import Path
 import sqlite3
@@ -24,11 +26,8 @@ def _decrypt_legacy(cipher, sealed: bytes, context: bytes) -> bytes:
         raise ValueError("Could not unlock legacy memory.") from exc
 
 
-def migrate_legacy_synthetic_store(source: Path, target: EncryptedMemoryStore,
-                                   relationship_id: str, passphrase: str) -> dict[str, int]:
-    """Copy one complete relationship without writing to the source."""
-    if source.resolve() == target.path.resolve():
-        raise ValueError("Source and destination must be different.")
+@contextmanager
+def _read_legacy(source: Path, relationship_id: str, passphrase: str):
     with closing(sqlite3.connect(source.resolve().as_uri() + "?mode=ro", uri=True)) as old:
         old.row_factory = sqlite3.Row
         old.execute("PRAGMA trusted_schema=OFF")
@@ -56,6 +55,28 @@ def migrate_legacy_synthetic_store(source: Path, target: EncryptedMemoryStore,
             if _decrypt_legacy(cipher, key["sealed"], LEGACY_CONTEXT) != b"mvp41-key-check":
                 raise ValueError("Invalid legacy key check.")
 
+        yield old, relationships[0], cipher
+
+
+def _legacy_rows(old, table, columns, relationship_id, cipher):
+    projection = ", ".join(columns)
+    for old_row in old.execute(f"SELECT {projection} FROM {table} WHERE relationship_id=?",
+                               (relationship_id,)):
+        row = dict(old_row)
+        if table == "memory_records" and cipher is not None:
+            binding = [row["relationship_id"], row["memory_id"], row["version"]]
+            context = LEGACY_CONTEXT + json.dumps(binding).encode("utf-8")
+            row["content"] = _decrypt_legacy(cipher, row["content"], context).decode("utf-8")
+        yield row
+
+
+def migrate_legacy_synthetic_store(source: Path, target: EncryptedMemoryStore,
+                                   relationship_id: str, passphrase: str) -> dict[str, int]:
+    """Copy one complete relationship without writing to the source."""
+    if source.resolve() == target.path.resolve():
+        raise ValueError("Source and destination must be different.")
+    with _read_legacy(source, relationship_id, passphrase) as (old, relationship, cipher):
+
         with target._transaction() as new:
             if new.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='legacy_migration'"
@@ -63,21 +84,15 @@ def migrate_legacy_synthetic_store(source: Path, target: EncryptedMemoryStore,
                 raise ValueError("The sealed workspace already contains history or a migration.")
             new.execute("PRAGMA defer_foreign_keys=ON")
             new.execute("DELETE FROM relationships WHERE relationship_id=?", (relationship_id,))
-            new.execute("INSERT INTO relationships VALUES (?, ?, ?, ?)", tuple(relationships[0]))
+            new.execute("INSERT INTO relationships VALUES (?, ?, ?, ?)", tuple(relationship))
             counts = {}
             for table in TABLES:
                 columns = [row["name"] for row in new.execute(f"PRAGMA table_info({table})")]
                 projection = ", ".join(columns)
                 placeholders = ", ".join("?" for _ in columns)
                 count = 0
-                for old_row in old.execute(f"SELECT {projection} FROM {table} WHERE relationship_id=?",
-                                           (relationship_id,)):
-                    row = dict(old_row)
+                for row in _legacy_rows(old, table, columns, relationship_id, cipher):
                     if table == "memory_records":
-                        if cipher is not None:
-                            binding = [row["relationship_id"], row["memory_id"], row["version"]]
-                            context = LEGACY_CONTEXT + json.dumps(binding).encode("utf-8")
-                            row["content"] = _decrypt_legacy(cipher, row["content"], context).decode("utf-8")
                         target._record(row)
                     new.execute(f"INSERT INTO {table} ({projection}) VALUES ({placeholders})",
                                 tuple(row[column] for column in columns))
@@ -86,3 +101,62 @@ def migrate_legacy_synthetic_store(source: Path, target: EncryptedMemoryStore,
             new.execute("CREATE TABLE legacy_migration (completed INTEGER NOT NULL CHECK(completed=1))")
             new.execute("INSERT INTO legacy_migration VALUES (1)")
     return counts
+
+LEGACY_FILENAMES = ("encrypted-history.sqlite3", "history.sqlite3")
+
+
+@dataclass(frozen=True)
+class LegacyComparison:
+    source: Path
+    fingerprint: str
+    matching: bool
+    counts: tuple[tuple[str, int, int, bool], ...]
+
+
+def _deletion_fingerprint(source: Path, target: EncryptedMemoryStore) -> str:
+    if (source.name not in LEGACY_FILENAMES or source.parent.resolve() != target.path.parent.resolve()
+            or source.is_symlink() or not source.is_file() or source.samefile(target.path)):
+        raise ValueError("Unexpected legacy file.")
+    if any(source.with_name(source.name + suffix).exists() for suffix in ("-wal", "-shm", "-journal")):
+        raise ValueError("Close the legacy app and finish pending SQLite writes before deleting.")
+    with source.open("rb") as stream:
+        digest = sha256()
+        while chunk := stream.read(128 * 1024):
+            digest.update(chunk)
+    stat = source.stat()
+    return f"{stat.st_dev}:{stat.st_ino}:{stat.st_size}:{stat.st_mtime_ns}:{digest.hexdigest()}"
+
+
+def _compare_legacy(source, target, relationship_id, passphrase, new) -> LegacyComparison:
+    before = _deletion_fingerprint(source, target)
+    with _read_legacy(source, relationship_id, passphrase) as (old, _, cipher):
+        counts = []
+        for table in ("relationships", *TABLES):
+            columns = [row["name"] for row in new.execute(f"PRAGMA table_info({table})")]
+            original = list(_legacy_rows(old, table, columns, relationship_id, cipher))
+            migrated = [dict(row) for row in new.execute(
+                f"SELECT * FROM {table} WHERE relationship_id=?", (relationship_id,)
+            )]
+            left = sorted(json.dumps(row, sort_keys=True) for row in original)
+            right = sorted(json.dumps(row, sort_keys=True) for row in migrated)
+            counts.append((table, len(left), len(right), left == right))
+    if _deletion_fingerprint(source, target) != before:
+        raise ValueError("The legacy file changed during verification.")
+    return LegacyComparison(source, before, all(row[3] for row in counts), tuple(counts))
+
+
+def compare_legacy_synthetic_store(source: Path, target: EncryptedMemoryStore,
+                                   relationship_id: str, passphrase: str) -> LegacyComparison:
+    with target._transaction() as new:
+        return _compare_legacy(source, target, relationship_id, passphrase, new)
+
+
+def delete_verified_legacy_store(source: Path, target: EncryptedMemoryStore, relationship_id: str,
+                                 passphrase: str, *, reviewed: LegacyComparison, approved: bool) -> None:
+    if approved is not True or not reviewed.matching or reviewed.source != source:
+        raise ValueError("A matching comparison and explicit deletion approval are required.")
+    with target._transaction() as new:
+        current = _compare_legacy(source, target, relationship_id, passphrase, new)
+        if current != reviewed or not current.matching:
+            raise ValueError("The comparison changed. Review it again before deleting.")
+        source.unlink()
