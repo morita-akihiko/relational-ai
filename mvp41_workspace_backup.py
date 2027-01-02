@@ -16,11 +16,20 @@ from implementation.mvp41_transfer_encryption import decrypt_transfer, encrypt_t
 from implementation.relational_history import require_id, utc_now
 from mvp4_app import ERRORS
 
-BACKUP_PREFIX = b"MVP41-SYNTHETIC-WORKSPACE\x01"
+LEGACY_BACKUP_PREFIX = b"MVP41-SYNTHETIC-WORKSPACE\x01"
+BACKUP_PREFIX = b"MVP41-SYNTHETIC-WORKSPACE\x02"
 
 
 WITHDRAWALS_PREFIX = b"MVP41-SYNTHETIC-WITHDRAWALS\x02"
 VERSION_TABLE = "withdrawal_versions"
+BACKUP_VERSION_TABLE = "backup_version"
+
+
+@dataclass(frozen=True)
+class WorkspaceBackup:
+    image: bytes
+    version: int | None
+    created_at: datetime | None
 
 
 @dataclass(frozen=True)
@@ -115,11 +124,42 @@ def unlock_withdrawal_checkpoint(blob: bytes, passphrase: str) -> WithdrawalChec
     return WithdrawalCheckpoint(relationship_id, data["workspace_created_at"], frozenset(ids), version, timestamp)
 
 
-def _check_checkpoint(source, relationship, checkpoint):
-    if (checkpoint is None or checkpoint.relationship_id != relationship["relationship_id"]
-            or checkpoint.workspace_created_at != relationship["created_at"]
-            or not _withdrawal_ids(source, relationship["relationship_id"]) <= checkpoint.memory_ids):
-        raise ValueError("A matching withdrawal checkpoint is required.")
+def _backup_metadata(db):
+    if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+                  (BACKUP_VERSION_TABLE,)).fetchone() is None:
+        return None
+    row = db.execute("SELECT version, created_at FROM backup_version WHERE id=1").fetchone()
+    if row is None or type(row["version"]) is not int or row["version"] < 1:
+        raise ValueError("Invalid backup version.")
+    created_at = datetime.fromisoformat(row["created_at"])
+    if created_at.utcoffset() != timedelta(0):
+        raise ValueError("Backup creation time must be in UTC.")
+    return row["version"], created_at
+
+
+def _save_backup_metadata(db, version, created_at):
+    db.execute(
+        "CREATE TABLE IF NOT EXISTS backup_version (id INTEGER PRIMARY KEY CHECK(id=1), "
+        "version INTEGER NOT NULL, created_at TEXT NOT NULL)"
+    )
+    db.execute("INSERT OR REPLACE INTO backup_version VALUES (1, ?, ?)",
+               (version, created_at.isoformat()))
+
+
+def _checkpoint_matches_workspace(relationship, checkpoint):
+    return (checkpoint is not None and checkpoint.relationship_id == relationship["relationship_id"]
+            and checkpoint.workspace_created_at == relationship["created_at"])
+
+
+def _check_checkpoint(source, relationship, checkpoint, backup):
+    if not _checkpoint_matches_workspace(relationship, checkpoint):
+        raise ValueError("The withdrawal file belongs to a different workspace.")
+    if backup.created_at is None:
+        raise ValueError("The backup creation time is unknown.")
+    if checkpoint.issued_at < backup.created_at:
+        raise ValueError("The withdrawal file predates the backup.")
+    if not _withdrawal_ids(source, relationship["relationship_id"]) <= checkpoint.memory_ids:
+        raise ValueError("The withdrawal file omits IDs recorded in the backup.")
 
 
 
@@ -133,10 +173,10 @@ def _compare_version(db, checkpoint):
         raise ValueError("Older or conflicting withdrawal version.")
     return recorded
 
-def apply_backup_withdrawals(image: bytes, store: EncryptedMemoryStore, relationship_id: str,
+def apply_backup_withdrawals(image: WorkspaceBackup, store: EncryptedMemoryStore, relationship_id: str,
                              checkpoint: WithdrawalCheckpoint) -> None:
     with _read_backup(image, relationship_id) as (source, relationship), store._transaction() as target:
-        _check_checkpoint(source, relationship, checkpoint)
+        _check_checkpoint(source, relationship, checkpoint, image)
         _compare_version(source, checkpoint)
         _compare_version(target, checkpoint)
         if any(target.execute(f"SELECT 1 FROM {table} LIMIT 1").fetchone()
@@ -149,28 +189,53 @@ def apply_backup_withdrawals(image: bytes, store: EncryptedMemoryStore, relation
 
 def create_workspace_backup(store: EncryptedMemoryStore, passphrase: str) -> bytes:
     with store._transaction() as db:
-        image = db.serialize()
-    return encrypt_transfer(BACKUP_PREFIX + image, passphrase)
+        previous = _backup_metadata(db)
+        version = (previous[0] if previous is not None else 0) + 1
+        created_at = utc_now()
+        header = json.dumps({"version": version, "created_at": created_at.isoformat()}).encode("utf-8")
+        encrypted = encrypt_transfer(
+            BACKUP_PREFIX + len(header).to_bytes(4, "big") + header + db.serialize(), passphrase,
+        )
+        _save_backup_metadata(db, version, created_at)
+    return encrypted
 
 
-def unlock_workspace_backup(blob: bytes, passphrase: str) -> bytes:
+def unlock_workspace_backup(blob: bytes, passphrase: str) -> WorkspaceBackup:
     payload = decrypt_transfer(blob, passphrase)
+    if payload.startswith(LEGACY_BACKUP_PREFIX):
+        return WorkspaceBackup(payload[len(LEGACY_BACKUP_PREFIX):], None, None)
     if not payload.startswith(BACKUP_PREFIX):
         raise ValueError("Not a synthetic workspace backup.")
-    return payload[len(BACKUP_PREFIX):]
+    body = payload[len(BACKUP_PREFIX):]
+    size = int.from_bytes(body[:4], "big")
+    if not 1 <= size <= 1024 or len(body) <= 4 + size:
+        raise ValueError("Invalid backup header.")
+    try:
+        header = json.loads(body[4:4 + size])
+    except (ValueError, RecursionError) as exc:
+        raise ValueError("Invalid backup header.") from exc
+    if not isinstance(header, dict):
+        raise ValueError("Invalid backup header.")
+    version, timestamp = header.get("version"), header.get("created_at")
+    if type(version) is not int or not 1 <= version < 2**63 or not isinstance(timestamp, str):
+        raise ValueError("Invalid backup version or creation time.")
+    created_at = datetime.fromisoformat(timestamp)
+    if created_at.utcoffset() != timedelta(0):
+        raise ValueError("Backup creation time must be in UTC.")
+    return WorkspaceBackup(body[4 + size:], version, created_at)
 
 
 @contextmanager
-def _read_backup(image: bytes, relationship_id: str):
+def _read_backup(image: WorkspaceBackup, relationship_id: str):
     with closing(sqlite3.connect(":memory:")) as source:
-        source.deserialize(image)
+        source.deserialize(image.image)
         source.row_factory = sqlite3.Row
         source.execute("PRAGMA trusted_schema=OFF")
         source.execute("PRAGMA query_only=ON")
         expected = {"relationships", *TABLES}
         tables = {row[0] for row in source.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         if (source.execute("PRAGMA user_version").fetchone()[0] != STORAGE_SCHEMA_VERSION
-                or tables - {"legacy_migration", VERSION_TABLE} != expected):
+                or tables - {"legacy_migration", VERSION_TABLE, BACKUP_VERSION_TABLE} != expected):
             raise ValueError("Unsupported backup schema.")
         relationships = source.execute("SELECT * FROM relationships").fetchall()
         if len(relationships) != 1 or relationships[0]["relationship_id"] != relationship_id:
@@ -181,17 +246,17 @@ def _read_backup(image: bytes, relationship_id: str):
         yield source, relationships[0]
 
 
-def inspect_workspace_backup(image: bytes, relationship_id: str) -> dict[str, int]:
+def inspect_workspace_backup(image: WorkspaceBackup, relationship_id: str) -> dict[str, int]:
     with _read_backup(image, relationship_id) as (source, _):
         return {table: source.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
                 for table in TABLES}
 
 
-def restore_workspace_backup(image: bytes, store: EncryptedMemoryStore, relationship_id: str,
+def restore_workspace_backup(image: WorkspaceBackup, store: EncryptedMemoryStore, relationship_id: str,
                              *, checkpoint: WithdrawalCheckpoint | None = None) -> None:
     """Restore into an empty destination while preserving local withdrawal markers."""
     with _read_backup(image, relationship_id) as (source, relationship), store._transaction() as target:
-        _check_checkpoint(source, relationship, checkpoint)
+        _check_checkpoint(source, relationship, checkpoint, image)
         _compare_version(source, checkpoint)
         recorded = _compare_version(target, checkpoint)
         if recorded is None or recorded["version"] != checkpoint.version:
@@ -204,6 +269,10 @@ def restore_workspace_backup(image: bytes, store: EncryptedMemoryStore, relation
         )}
         if not checkpoint.memory_ids <= blocked:
             raise ValueError("Apply the withdrawal checkpoint before restoring.")
+        version, created_at = image.version, image.created_at
+        local_metadata = _backup_metadata(target)
+        if local_metadata is None or local_metadata[0] < version:
+            _save_backup_metadata(target, version, created_at)
         # Preserve metadata of unaffected records without copying blocked versions or their event families.
         events = source.execute("SELECT * FROM relational_events").fetchall()
         excluded_events = {row["source_event_id"] for row in source.execute(
@@ -280,6 +349,7 @@ def render_workspace_backup(store: EncryptedMemoryStore, relationship_id: str) -
         if inspect:
             state.pop("mvp41_restore_preview", None)
             state.pop("mvp41_applied_checkpoint", None)
+            state.pop("mvp41_checkpoint_comparison", None)
             try:
                 image = unlock_workspace_backup(blob, password)
                 counts = inspect_workspace_backup(image, relationship_id)
@@ -291,6 +361,13 @@ def render_workspace_backup(store: EncryptedMemoryStore, relationship_id: str) -
         if preview is not None:
             _, image, counts = preview
             st.table([{"Data": table, "Records": count} for table, count in counts.items()])
+            with _read_backup(image, relationship_id) as (source, relationship):
+                same_lineage = relationship["created_at"]
+            if image.created_at is None:
+                st.warning("Backup version and creation time are unknown. Create a new backup to restore.")
+                return
+            version, created_at = image.version, image.created_at
+            st.caption(f"Backup version {version} · created {created_at.isoformat()}")
             st.caption("Latest version cannot be verified across offline devices. "
                        "Select the newest withdrawal file from the source, even if it has zero IDs.")
             withdrawal_file = st.file_uploader("Encrypted withdrawal file", type=["mvp41withdrawals"],
@@ -305,13 +382,36 @@ def render_workspace_backup(store: EncryptedMemoryStore, relationship_id: str) -
                     apply = st.form_submit_button("Verify and apply withdrawal file")
                 if apply:
                     state.pop("mvp41_applied_checkpoint", None)
+                    state.pop("mvp41_checkpoint_comparison", None)
                     try:
                         checkpoint = unlock_withdrawal_checkpoint(withdrawal_blob, secret)
-                        apply_backup_withdrawals(image, store, relationship_id, checkpoint)
                     except ERRORS:
-                        st.error("Could not apply this withdrawal file. It may be invalid, older than the recorded version, or conflicting.")
+                        st.error("Could not authenticate the withdrawal file.")
                     else:
-                        state.mvp41_applied_checkpoint = (blob, withdrawal_blob, checkpoint)
+                        same_workspace = (checkpoint.relationship_id == relationship_id
+                                          and checkpoint.workspace_created_at == same_lineage)
+                        new_enough = checkpoint.issued_at >= created_at
+                        state.mvp41_checkpoint_comparison = (blob, withdrawal_blob, checkpoint, same_workspace, new_enough)
+                        if same_workspace and new_enough:
+                            try:
+                                apply_backup_withdrawals(image, store, relationship_id, checkpoint)
+                            except ERRORS:
+                                st.error("Could not apply this withdrawal version. Check its version and destination.")
+                            else:
+                                state.mvp41_applied_checkpoint = (blob, withdrawal_blob, checkpoint)
+            comparison = state.get("mvp41_checkpoint_comparison")
+            if comparison is not None and comparison[:2] == (blob, withdrawal_blob):
+                _, _, checkpoint, same_workspace, new_enough = comparison
+                st.table([
+                    {"File": "Backup", "Version": version, "UTC": created_at.isoformat()},
+                    {"File": "Withdrawals", "Version": checkpoint.version, "UTC": checkpoint.issued_at.isoformat()},
+                ])
+                if not same_workspace:
+                    st.error("Different workspace: restore blocked.")
+                if not new_enough:
+                    st.error("The withdrawal file predates the backup: restore blocked.")
+                if same_workspace and new_enough:
+                    st.caption("Same workspace. Withdrawal issue time is at or after backup creation.")
             applied = state.get("mvp41_applied_checkpoint")
             if applied is not None:
                 checkpoint = applied[2]
