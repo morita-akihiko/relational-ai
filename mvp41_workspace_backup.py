@@ -102,7 +102,7 @@ def create_withdrawal_checkpoint(store: EncryptedMemoryStore, relationship_id: s
         return _issue_withdrawal_checkpoint(db, relationship_id, passphrase, backup, initial=initial)
 
 
-def _issue_withdrawal_checkpoint(db, relationship_id, passphrase, backup, *, initial=None):
+def _next_withdrawal_checkpoint(db, relationship_id, backup, *, initial=None):
     with _read_backup(backup, relationship_id) as (source, relationship):
         row = db.execute("SELECT created_at FROM relationships WHERE relationship_id=?",
                          (relationship_id,)).fetchone()
@@ -121,8 +121,17 @@ def _issue_withdrawal_checkpoint(db, relationship_id, passphrase, backup, *, ini
         if initial is not None:
             _check_bundle_update(initial, checkpoint)
         _compare_version(source, checkpoint)
-        encrypted = encrypt_transfer(WITHDRAWALS_PREFIX + checkpoint.payload(), passphrase)
-        _save_version(db, checkpoint)
+        return checkpoint
+
+
+def _issue_withdrawal_checkpoint(db, relationship_id, passphrase, backup, *, initial=None):
+    checkpoint = _next_withdrawal_checkpoint(db, relationship_id, backup, initial=initial)
+    return _seal_withdrawal_checkpoint(db, checkpoint, passphrase)
+
+
+def _seal_withdrawal_checkpoint(db, checkpoint, passphrase):
+    encrypted = encrypt_transfer(WITHDRAWALS_PREFIX + checkpoint.payload(), passphrase)
+    _save_version(db, checkpoint)
     return encrypted
 
 
@@ -295,31 +304,74 @@ def unlock_workspace_bundle(blob: bytes, backup_passphrase: str, withdrawal_pass
     )
 
 
-def update_workspace_bundle(blob: bytes, later_blob: bytes, relationship_id: str, *,
-                            backup_passphrase: str, bundled_passphrase: str, later_passphrase: str) -> bytes:
-    members = _read_workspace_bundle_members(blob)
-    backup, current = _unlock_workspace_bundle_members(
-        members, backup_passphrase, bundled_passphrase, relationship_id,
-    )
-    later = unlock_withdrawal_checkpoint(later_blob, later_passphrase)
+@dataclass(frozen=True)
+class BundleUpdatePreview:
+    backup_id: str
+    current_version: int
+    next_version: int
+    added_ids: frozenset[str]
+
+
+def _bundle_update_preview(current, later) -> BundleUpdatePreview:
+    return BundleUpdatePreview(current.backup_id, current.version, later.version,
+                               later.memory_ids - current.memory_ids)
+
+
+def _check_reviewed_update(current, later, reviewed) -> None:
+    actual = _bundle_update_preview(current, later)
+    if not actual.added_ids:
+        raise ValueError("No new withdrawal or deletion IDs. The ZIP and withdrawal version were kept.")
+    if reviewed != actual:
+        raise ValueError("Preview and approve the current changes before preparing the ZIP.")
+
+
+def _validated_replacement(backup, current, replacement, passphrase, relationship_id):
+    later = unlock_withdrawal_checkpoint(replacement, passphrase)
     with _read_backup(backup, relationship_id) as (source, relationship):
         _check_checkpoint(source, relationship, later, backup)
         _compare_version(source, later)
         _check_bundle_update(current, later)
+    return later
+
+
+def preview_workspace_bundle_update(blob: bytes, store: EncryptedMemoryStore, relationship_id: str, *,
+                                    backup_passphrase: str, bundled_passphrase: str,
+                                    replacement: bytes | None = None,
+                                    later_passphrase: str = "") -> BundleUpdatePreview:
+    backup, current = unlock_workspace_bundle(blob, backup_passphrase, bundled_passphrase, relationship_id)
+    if replacement is None:
+        with store._transaction() as db:
+            later = _next_withdrawal_checkpoint(db, relationship_id, backup, initial=current)
+    else:
+        later = _validated_replacement(backup, current, replacement, later_passphrase, relationship_id)
+    return _bundle_update_preview(current, later)
+
+
+def update_workspace_bundle(blob: bytes, later_blob: bytes, relationship_id: str, *,
+                            backup_passphrase: str, bundled_passphrase: str, later_passphrase: str,
+                            reviewed: BundleUpdatePreview | None = None) -> bytes:
+    members = _read_workspace_bundle_members(blob)
+    backup, current = _unlock_workspace_bundle_members(
+        members, backup_passphrase, bundled_passphrase, relationship_id,
+    )
+    later = _validated_replacement(backup, current, later_blob, later_passphrase, relationship_id)
+    _check_reviewed_update(current, later, reviewed)
     return _pack_workspace_bundle(members[0], later_blob)
 
 
 def refresh_workspace_bundle(blob: bytes, store: EncryptedMemoryStore, relationship_id: str, *,
-                             backup_passphrase: str, bundled_passphrase: str) -> bytes:
-    """Issue a new checkpoint and preserve the selected ZIP's encrypted backup."""
+                             backup_passphrase: str, bundled_passphrase: str,
+                             reviewed: BundleUpdatePreview) -> bytes:
+    """Issue a reviewed checkpoint and preserve the selected ZIP's encrypted backup."""
     members = _read_workspace_bundle_members(blob)
     backup, current = _unlock_workspace_bundle_members(
         members, backup_passphrase, bundled_passphrase, relationship_id,
     )
     with store._transaction() as db:
-        later = _issue_withdrawal_checkpoint(db, relationship_id, bundled_passphrase,
-                                             backup, initial=current)
-        refreshed = _pack_workspace_bundle(members[0], later)
+        later = _next_withdrawal_checkpoint(db, relationship_id, backup, initial=current)
+        _check_reviewed_update(current, later, reviewed)
+        sealed = _seal_withdrawal_checkpoint(db, later, bundled_passphrase)
+        refreshed = _pack_workspace_bundle(members[0], sealed)
     return refreshed
 
 
@@ -453,33 +505,59 @@ def _render_workspace_bundle_update(store: EncryptedMemoryStore, relationship_id
         original_blob = original.getvalue() if original is not None else None
         replacement_blob = replacement.getvalue() if replacement is not None else None
         inputs = (method, original_blob, replacement_blob)
-        previous = state.get("mvp41_updated_bundle")
-        if previous is not None and previous[0] != inputs:
-            state.pop("mvp41_updated_bundle", None)
+        for key in ("mvp41_bundle_update_preview", "mvp41_updated_bundle"):
+            previous = state.get(key)
+            if previous is not None and previous[0] != inputs:
+                state.pop(key, None)
+        pending = state.get("mvp41_bundle_update_preview")
+        if pending is not None:
+            review = pending[1]
+            st.text(f"Backup ID: {review.backup_id}")
+            shown_version = review.next_version if review.added_ids else review.current_version
+            st.text(f"Withdrawal version: {review.current_version} → {shown_version}")
+            if review.added_ids:
+                st.caption("Withdrawal or deletion IDs to add")
+                st.code("\n".join(sorted(review.added_ids)))
+            else:
+                st.info("No new withdrawals or deletions. The ZIP and version will stay unchanged.")
         with st.form("mvp41_update_bundle", clear_on_submit=True):
             backup_secret = st.text_input("Backup passphrase for ZIP update", type="password")
             current_secret = st.text_input("Current bundled withdrawal passphrase", type="password")
+            later_secret = ""
             if from_workspace:
                 st.caption("The refreshed ZIP uses the same two passphrases.")
             else:
                 later_secret = st.text_input("Newer withdrawal file passphrase", type="password")
-            prepare = st.form_submit_button("Prepare updated ZIP")
-        if prepare:
+            preview = st.form_submit_button("Preview ZIP update")
+            approve = False
+            if pending is not None and pending[1].added_ids:
+                st.caption("Re-enter the passphrases and approve the displayed changes to prepare the ZIP.")
+                approve = st.form_submit_button("Approve and prepare updated ZIP")
+        if preview or approve:
             state.pop("mvp41_updated_bundle", None)
+            state.pop("mvp41_bundle_update_preview", None)
             try:
                 if original_blob is None:
                     raise ValueError("Select the ZIP to update.")
-                if from_workspace:
+                if not from_workspace and replacement_blob is None:
+                    raise ValueError("Select the newer withdrawal file.")
+                if preview:
+                    review = preview_workspace_bundle_update(
+                        original_blob, store, relationship_id, backup_passphrase=backup_secret,
+                        bundled_passphrase=current_secret, replacement=replacement_blob,
+                        later_passphrase=later_secret,
+                    )
+                    state.mvp41_bundle_update_preview = (inputs, review)
+                    st.rerun()
+                elif from_workspace:
                     updated = refresh_workspace_bundle(
                         original_blob, store, relationship_id, backup_passphrase=backup_secret,
-                        bundled_passphrase=current_secret,
+                        bundled_passphrase=current_secret, reviewed=pending[1],
                     )
                 else:
-                    if replacement_blob is None:
-                        raise ValueError("Select the newer withdrawal file.")
                     updated = update_workspace_bundle(
                         original_blob, replacement_blob, relationship_id, backup_passphrase=backup_secret,
-                        bundled_passphrase=current_secret, later_passphrase=later_secret,
+                        bundled_passphrase=current_secret, later_passphrase=later_secret, reviewed=pending[1],
                     )
             except ValueError as exc:
                 st.error(f"ZIP update blocked: {exc}")
