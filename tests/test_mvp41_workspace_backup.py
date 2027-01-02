@@ -512,6 +512,9 @@ class SyntheticWorkspaceBackupTest(unittest.TestCase):
             enter("Storage passphrase", "synthetic storage secret")
             press("Unlock synthetic memory")
 
+            next(w for w in app.radio if w.label == "Withdrawal update source").set_value(
+                "Existing withdrawal file").run()
+
             def prepare(replacement, secret):
                 uploads["mvp41_bundle_update_replacement"] = replacement
                 app.run()
@@ -529,7 +532,7 @@ class SyntheticWorkspaceBackupTest(unittest.TestCase):
             prepare(later, later_secret)
             self.assertFalse(app.exception)
             self.assertTrue(any("Updated ZIP prepared" in ok.value for ok in app.success))
-            updated = app.session_state.mvp41_updated_bundle[2]
+            updated = app.session_state.mvp41_updated_bundle[1]
 
         with ZipFile(io.BytesIO(updated)) as archive:
             self.assertEqual(archive.read(BACKUP_FILENAME), original_backup)
@@ -543,5 +546,80 @@ class SyntheticWorkspaceBackupTest(unittest.TestCase):
         target = self.open_store("updated-zip.sqlite3")
         apply_backup_withdrawals(backup, target, self.relationship, checkpoint)
         restore_workspace_backup(backup, target, self.relationship, checkpoint=checkpoint)
+        self.assertEqual({r.proposal for r in target.list_memory(self.relationship)},
+                         {self.active, self.revoked})
+
+    def test_refresh_zip_from_current_workspace_and_restore_without_extra_file(self):
+        backup_secret, withdrawal_secret = "synthetic backup secret", "current withdrawal secret"
+        bundle = create_workspace_backup_bundle(self.source, self.relationship, backup_secret, withdrawal_secret)
+        backup, initial = unlock_workspace_bundle(bundle, backup_secret, withdrawal_secret, self.relationship)
+        with ZipFile(io.BytesIO(bundle)) as archive:
+            original_backup = archive.read(BACKUP_FILENAME)
+            original_withdrawals = archive.read(WITHDRAWALS_FILENAME)
+        second = create_workspace_backup_bundle(self.source, self.relationship, backup_secret, withdrawal_secret)
+        with ZipFile(io.BytesIO(second)) as archive:
+            wrong_id = archive.read(WITHDRAWALS_FILENAME)
+        self.source.delete(self.relationship, self.deleted.memory_id, expected_version=1)
+
+        def pack(withdrawals):
+            output = io.BytesIO()
+            with ZipFile(output, "w") as archive:
+                archive.writestr(BACKUP_FILENAME, original_backup)
+                if withdrawals is not None:
+                    archive.writestr(WITHDRAWALS_FILENAME, withdrawals)
+            return output.getvalue()
+
+        directory = self.home / ".relational-ai-mvp41-synthetic"
+        directory.mkdir()
+        path = directory / "sealed-history.sqlite3"
+        path.write_bytes(self.source.path.read_bytes())
+        uploads = {}
+        settings = {"MVP41_LOCAL_SYNTHETIC": "1", "MVP41_ENABLE_LLM": "0"}
+        with (patch.dict(os.environ, settings),
+              patch("pathlib.Path.home", return_value=self.home),
+              patch("streamlit.get_option", return_value="127.0.0.1"),
+              patch("streamlit.file_uploader", side_effect=lambda *a, **kw:
+                    io.BytesIO(uploads[kw["key"]]) if kw.get("key") in uploads else None)):
+            app = AppTest.from_file("mvp41_app.py").run()
+
+            def enter(label, value):
+                next(w for w in app.text_input if w.label == label).set_value(value)
+
+            def press(label):
+                next(b for b in app.button if b.label == label).click().run()
+
+            enter("Storage passphrase", "synthetic storage secret")
+            press("Unlock synthetic memory")
+
+            def refresh(candidate):
+                uploads["mvp41_bundle_update_original"] = candidate
+                app.run()
+                enter("Backup passphrase for ZIP update", backup_secret)
+                enter("Current bundled withdrawal passphrase", withdrawal_secret)
+                press("Prepare updated ZIP")
+
+            initial_store = path.read_bytes()
+            modified = original_withdrawals[:-1] + bytes([original_withdrawals[-1] ^ 1])
+            for invalid in (pack(None), pack(modified), pack(wrong_id)):
+                refresh(invalid)
+                self.assertTrue(app.error)
+                self.assertNotIn("mvp41_updated_bundle", app.session_state)
+                self.assertEqual(path.read_bytes(), initial_store)
+
+            refresh(bundle)
+            self.assertFalse(app.exception)
+            self.assertTrue(any("Updated ZIP prepared" in ok.value for ok in app.success))
+            updated = app.session_state.mvp41_updated_bundle[1]
+
+        with ZipFile(io.BytesIO(updated)) as archive:
+            self.assertEqual(archive.read(BACKUP_FILENAME), original_backup)
+        restored_backup, latest = unlock_workspace_bundle(updated, backup_secret, withdrawal_secret,
+                                                           self.relationship)
+        self.assertEqual(restored_backup.backup_id, backup.backup_id)
+        self.assertGreater(latest.version, initial.version)
+        self.assertIn(self.deleted.memory_id, latest.memory_ids)
+        target = self.open_store("refreshed-restore.sqlite3")
+        apply_backup_withdrawals(restored_backup, target, self.relationship, latest)
+        restore_workspace_backup(restored_backup, target, self.relationship, checkpoint=latest)
         self.assertEqual({r.proposal for r in target.list_memory(self.relationship)},
                          {self.active, self.revoked})
