@@ -22,6 +22,8 @@ from mvp41_workspace_backup import (
 
 class SyntheticWorkspaceBackupTest(unittest.TestCase):
     def setUp(self):
+        self.enterContext(patch("implementation.mvp41_windows_auth.confirm_windows_owner",
+                                return_value="S-1-5-21-1000"))
         self.home = Path(self.enterContext(TemporaryDirectory()))
         self.relationship = "mvp41-local-synthetic"
         self.source = self.open_store("source.sqlite3")
