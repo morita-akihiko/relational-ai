@@ -431,3 +431,25 @@ separate withdrawal upload is unnecessary for that version.
 156 tests passed using synthetic data, including ID mismatch, same-version
 and downgrade rejection, byte-for-byte preservation of the encrypted backup,
 and restore from the updated ZIP alone with a deleted memory excluded.
+
+## Refresh a ZIP from the current workspace
+
+In **Update the withdrawal file inside a backup ZIP**, keep **Withdrawal update
+source** set to **Current workspace**. Select the original ZIP and enter its
+two existing passphrases. **Prepare updated ZIP** authenticates the original
+pair, checks that it comes from the current workspace, and issues a newer
+withdrawal file from the workspace's current withdrawal and deletion IDs.
+It copies the encrypted backup byte-for-byte into the new ZIP, keeping its ID.
+The new withdrawal file uses the original bundled withdrawal passphrase.
+**Download updated ZIP** saves the pair; no intermediate download or upload
+of a standalone withdrawal file is required.
+
+The original ZIP is never rewritten. Wrong passphrases, missing, modified or
+mismatched members, or a workspace missing withdrawals already present
+in the original ZIP block the operation. The new version is recorded only
+when the refreshed ZIP has been prepared successfully. The **Existing
+withdrawal file** option still supports replacing the bundled file manually.
+
+157 tests passed using synthetic data. The direct-refresh UI test verifies
+rejection of invalid ZIPs without changing stored version state, identical
+backup bytes and ID, and restore from the refreshed ZIP alone.
