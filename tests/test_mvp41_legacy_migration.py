@@ -8,7 +8,10 @@ from unittest.mock import Mock, patch
 
 from implementation.memory_store import MemoryStore, StaleRevisionError
 from implementation.mvp41_encrypted_store import EncryptedMemoryStore
-from implementation.mvp41_legacy_migration import LEGACY_CONTEXT, migrate_legacy_synthetic_store
+from implementation.mvp41_legacy_migration import (
+    LEGACY_CONTEXT, compare_legacy_synthetic_store, delete_verified_legacy_store,
+    migrate_legacy_synthetic_store,
+)
 from implementation.mvp41_transfer_encryption import derive_passphrase_cipher
 from implementation.relational_history import MemoryCategory, MemoryProposal, MemoryScope, Relationship, utc_now
 
@@ -116,3 +119,41 @@ class LegacySyntheticMigrationTest(unittest.TestCase):
             self.assertFalse(app.exception)
             self.assertTrue(app.success)
             self.assertEqual(len(target.list_memory(self.relationship)), 2)
+            legacy_file = expected_directory / self.source.name
+            next(b for b in app.button if b.label == "Compare legacy and sealed workspaces").click().run()
+            self.assertTrue(app.session_state.mvp41_legacy_comparison.matching)
+            self.assertTrue(legacy_file.exists())
+            next(b for b in app.button if b.label == "Delete verified legacy file").click().run()
+            self.assertTrue(app.error)
+            self.assertTrue(legacy_file.exists())
+
+            next(b for b in app.button if b.label == "Compare legacy and sealed workspaces").click().run()
+            next(c for c in app.checkbox if c.label.startswith("I authorize permanent deletion")).check()
+            next(b for b in app.button if b.label == "Delete verified legacy file").click().run()
+            self.assertFalse(app.exception)
+            self.assertFalse(legacy_file.exists())
+            self.assertTrue(target.path.exists())
+            self.assertEqual(len(target.list_memory(self.relationship)), 2)
+
+
+
+    def test_comparison_checks_actual_content_and_rechecks_after_review(self):
+        migrate_legacy_synthetic_store(self.source, self.target, self.relationship, "")
+        reviewed = compare_legacy_synthetic_store(self.source, self.target, self.relationship, "")
+        self.assertTrue(reviewed.matching)
+        with self.assertRaises(ValueError):
+            delete_verified_legacy_store(self.source, self.target, self.relationship, "",
+                                         reviewed=reviewed, approved=False)
+        self.assertTrue(self.source.exists())
+
+        # Change the scope without changing row counts.
+        with sqlite3.connect(self.source) as source_db:
+            source_db.execute("UPDATE memory_records SET scope_id=? WHERE memory_id=?",
+                              ("changed-fictional-project", self.active.memory_id))
+        changed = compare_legacy_synthetic_store(self.source, self.target, self.relationship, "")
+        self.assertFalse(changed.matching)
+        self.assertIn(("memory_records", 2, 2, False), changed.counts)
+        with self.assertRaises(ValueError):
+            delete_verified_legacy_store(self.source, self.target, self.relationship, "",
+                                         reviewed=reviewed, approved=True)
+        self.assertTrue(self.source.exists())
