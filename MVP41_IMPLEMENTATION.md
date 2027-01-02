@@ -125,3 +125,24 @@ withdrawals only after the new withdrawal IDs are applied.
 135 tests passed, including cross-store review and approval, provenance and
 expiry preservation, and replay after withdrawal in both fresh and existing
 destinations.
+
+## Encrypted synthetic transfer
+
+Update the local environment with `python -m pip install -r requirements.txt`.
+In **Transfer approved synthetic memory**, enter a strong, unique passphrase,
+click **Prepare encrypted export**, then download the `.mvp41` file. Prepare a
+fresh export after changing or withdrawing a memory. On the destination, load
+the file, enter the same passphrase and click **Decrypt transfer**. Review and
+approve each candidate individually. Apply transferred withdrawals separately.
+
+Version 1 uses AES-256-GCM from the cryptography package, with a random 96-bit
+nonce and a key derived using PBKDF2-HMAC-SHA256 (600,000 iterations and a random
+128-bit salt). The file header is authenticated. An incorrect passphrase,
+damaged file, or legacy plaintext transfer cannot open an approval screen.
+The SQLite database is outside this file encryption and remains synthetic-only.
+Offline destinations enforce withdrawals after the encrypted update is decrypted
+and its withdrawal IDs are applied.
+
+The synthetic suite passed 136 tests, including wrong-passphrase rejection in
+the app, altered and truncated ciphertext rejection, cross-store approval, and
+blocking older encrypted exports after a transferred withdrawal.
