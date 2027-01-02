@@ -173,3 +173,26 @@ workspace. Old plaintext files and backups are not erased by this process.
 passphrase, the correct passphrase restoring usage in a new app session,
 verification of ciphertext in SQLite, encrypted revision redaction, and
 a stale import blocked after withdrawal and reopening the encrypted store.
+
+## Encrypted SQLite image (metadata included)
+
+The new workspace uses `~/.relational-ai-mvp41-synthetic/sealed-history.sqlite3`.
+The local SQLite file contains an authenticated encrypted database image and a
+key-derivation salt. The application opens the image in RAM, where existing
+memory, scope, expiry and withdrawal rules run unchanged. Writes replace the
+encrypted image in a SQLite transaction. Source references, project IDs,
+expiry timestamps, governance events and withdrawal IDs are inside the image.
+The outer file format and approximate data size are visible.
+
+The preceding `encrypted-history.sqlite3` is a separate workspace whose metadata
+remains readable. To move its synthetic records, use version `7e8268d` to
+prepare an encrypted transfer, then unlock the new workspace, apply the
+transferred withdrawals and reapprove the desired records. The older store
+and any backups are not modified. Previously retained history is not part of
+that transfer.
+
+138 tests passed. A reopened image preserves scope and expiry, including
+exclusion at the exact expiry time. The test inspects the on-disk container
+for the absence of synthetic metadata and verifies that a stale import stays
+blocked after applying a withdrawal and reopening the database. This feature
+is for synthetic data only.
