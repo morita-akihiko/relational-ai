@@ -28,6 +28,21 @@ class EncryptedMemoryStore(MemoryStore):
         finally:
             del self._unlock_secret
 
+    def bind_windows_owner(self, sid: str) -> None:
+        """Enroll on first successful unlock and reject a different account thereafter."""
+        if not isinstance(sid, str) or not sid.startswith("S-1-") or len(sid) > 184:
+            raise ValueError("Invalid Windows account identity.")
+        with self._transaction() as db:
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS windows_owner (id INTEGER PRIMARY KEY CHECK(id=1), "
+                "sid TEXT NOT NULL)"
+            )
+            owner = db.execute("SELECT sid FROM windows_owner WHERE id=1").fetchone()
+            if owner is None:
+                db.execute("INSERT INTO windows_owner VALUES (1, ?)", (sid,))
+            elif owner["sid"] != sid:
+                raise ValueError("This workspace belongs to another Windows account.")
+
     @contextmanager
     def _transaction(self) -> Iterator[sqlite3.Connection]:
         disk = sqlite3.connect(self.path, timeout=5, isolation_level=None)
