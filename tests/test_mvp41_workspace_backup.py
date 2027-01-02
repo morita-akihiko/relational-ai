@@ -10,8 +10,10 @@ from streamlit.testing.v1 import AppTest
 from implementation.memory_store import StaleRevisionError
 from implementation.mvp41_encrypted_store import EncryptedMemoryStore
 from implementation.relational_history import MemoryCategory, MemoryProposal, MemoryScope, Relationship
-from mvp41_memory_transfer import export_synthetic_memory, parse_transfer
-from mvp41_workspace_backup import create_workspace_backup, restore_workspace_backup, unlock_workspace_backup
+from mvp41_workspace_backup import (
+    apply_backup_withdrawals, create_withdrawal_checkpoint, create_workspace_backup,
+    restore_workspace_backup, unlock_withdrawal_checkpoint, unlock_workspace_backup,
+)
 
 
 class SyntheticWorkspaceBackupTest(unittest.TestCase):
@@ -23,6 +25,7 @@ class SyntheticWorkspaceBackupTest(unittest.TestCase):
         self.revoked = self.save(self.source, "withdrawn-id")
         self.deleted = self.save(self.source, "deleted-id")
         self.backup = create_workspace_backup(self.source, "synthetic backup secret")
+        self.withdrawals = create_withdrawal_checkpoint(self.source, self.relationship, "synthetic withdrawal secret")
 
     def open_store(self, name):
         store = EncryptedMemoryStore(self.home / name, "synthetic storage secret")
@@ -38,11 +41,12 @@ class SyntheticWorkspaceBackupTest(unittest.TestCase):
 
     def test_screen_requires_authentication_and_review_before_restore(self):
         settings = {"MVP41_LOCAL_SYNTHETIC": "1", "MVP41_ENABLE_LLM": "0"}
+        uploads = {"mvp41_backup_upload": self.backup}
         with (patch.dict(os.environ, settings),
               patch("pathlib.Path.home", return_value=self.home),
               patch("streamlit.get_option", return_value="127.0.0.1"),
               patch("streamlit.file_uploader", side_effect=lambda *a, **kw:
-                    io.BytesIO(self.backup) if kw.get("key") == "mvp41_backup_upload" else None)):
+                    io.BytesIO(uploads[kw["key"]]) if kw.get("key") in uploads else None)):
             app = AppTest.from_file("mvp41_app.py").run()
             next(w for w in app.text_input if w.label == "Storage passphrase").set_value("synthetic storage secret")
             next(b for b in app.button if b.label == "Unlock synthetic memory").click().run()
@@ -57,7 +61,16 @@ class SyntheticWorkspaceBackupTest(unittest.TestCase):
             inspect("synthetic backup secret")
             self.assertEqual(store.list_memory(self.relationship), [])
             self.assertTrue(next(b for b in app.button if b.label == "Restore reviewed backup").disabled)
-            next(c for c in app.checkbox if c.label.startswith("I checked for later withdrawals")).check().run()
+            uploads["mvp41_withdrawal_upload"] = self.withdrawals
+            app.run()
+            next(w for w in app.text_input if w.label == "Withdrawal passphrase for restore").set_value(
+                "wrong secret")
+            next(b for b in app.button if b.label == "Verify and apply withdrawal file").click().run()
+            self.assertTrue(next(b for b in app.button if b.label == "Restore reviewed backup").disabled)
+            self.assertEqual(store.list_memory(self.relationship), [])
+            next(w for w in app.text_input if w.label == "Withdrawal passphrase for restore").set_value(
+                "synthetic withdrawal secret")
+            next(b for b in app.button if b.label == "Verify and apply withdrawal file").click().run()
             next(b for b in app.button if b.label == "Restore reviewed backup").click().run()
             self.assertFalse(app.exception)
             self.assertEqual({r.proposal for r in store.list_memory(self.relationship)},
@@ -67,12 +80,17 @@ class SyntheticWorkspaceBackupTest(unittest.TestCase):
         self.source.revoke(self.relationship, self.revoked.memory_id, expected_version=1,
                            retain_history=True, source_session_id="synthetic-withdrawal")
         self.source.delete(self.relationship, self.deleted.memory_id, expected_version=1)
-        _, blocked = parse_transfer(export_synthetic_memory(self.source, self.relationship),
-                                    self.relationship)
+        current = create_withdrawal_checkpoint(self.source, self.relationship, "synthetic withdrawal secret")
+        checkpoint = unlock_withdrawal_checkpoint(current, "synthetic withdrawal secret")
+        self.assertEqual(checkpoint.memory_ids, {self.revoked.memory_id, self.deleted.memory_id})
         target = self.open_store("destination.sqlite3")
-        target.apply_transferred_withdrawals(self.relationship, blocked)
-        restore_workspace_backup(unlock_workspace_backup(self.backup, "synthetic backup secret"),
-                                 target, self.relationship)
+        image = unlock_workspace_backup(self.backup, "synthetic backup secret")
+        with self.assertRaises(ValueError):
+            restore_workspace_backup(image, target, self.relationship)
+        with self.assertRaises(ValueError):
+            restore_workspace_backup(image, target, self.relationship, checkpoint=checkpoint)
+        apply_backup_withdrawals(image, target, self.relationship, checkpoint)
+        restore_workspace_backup(image, target, self.relationship, checkpoint=checkpoint)
         target = EncryptedMemoryStore(target.path, "synthetic storage secret")
         self.assertEqual([r.proposal for r in target.list_memory(self.relationship)], [self.active])
         for proposal in (self.revoked, self.deleted):
@@ -81,11 +99,12 @@ class SyntheticWorkspaceBackupTest(unittest.TestCase):
 
     def test_errors_preserve_existing_database_and_roll_back_uncommitted_restore(self):
         image = unlock_workspace_backup(self.backup, "synthetic backup secret")
+        checkpoint = unlock_withdrawal_checkpoint(self.withdrawals, "synthetic withdrawal secret")
         target = self.open_store("existing.sqlite3")
         existing = self.save(target, "existing-id")
         original = target.path.read_bytes()
         with self.assertRaises(ValueError):
-            restore_workspace_backup(image, target, self.relationship)
+            restore_workspace_backup(image, target, self.relationship, checkpoint=checkpoint)
         self.assertEqual(target.path.read_bytes(), original)
         self.assertEqual(target.list_memory(self.relationship)[0].proposal, existing)
         damaged = self.backup[:-1] + bytes([self.backup[-1] ^ 1])
@@ -98,8 +117,26 @@ class SyntheticWorkspaceBackupTest(unittest.TestCase):
         failing_cipher = Mock(wraps=empty._cipher)
         failing_cipher.encrypt.side_effect = OSError("simulated commit failure")
         with patch.object(empty, "_cipher", failing_cipher), self.assertRaises(OSError):
-            restore_workspace_backup(image, empty, self.relationship)
+            restore_workspace_backup(image, empty, self.relationship, checkpoint=checkpoint)
         self.assertEqual(empty.path.read_bytes(), original)
         self.assertEqual(empty.list_memory(self.relationship), [])
         with self.assertRaises(StaleRevisionError):
             empty.confirm(self.relationship, self.revoked, confirmed=True)
+
+    def test_unrelated_or_incomplete_checkpoint_is_rejected(self):
+        foreign = self.open_store("foreign.sqlite3")
+        unrelated = create_withdrawal_checkpoint(foreign, self.relationship, "other secret")
+        target = self.open_store("fresh.sqlite3")
+        image = unlock_workspace_backup(self.backup, "synthetic backup secret")
+        with self.assertRaises(ValueError):
+            apply_backup_withdrawals(image, target, self.relationship,
+                                     unlock_withdrawal_checkpoint(unrelated, "other secret"))
+        self.source.delete(self.relationship, self.deleted.memory_id, expected_version=1)
+        newer = create_workspace_backup(self.source, "synthetic backup secret")
+        with self.assertRaises(ValueError):
+            apply_backup_withdrawals(unlock_workspace_backup(newer, "synthetic backup secret"),
+                                     target, self.relationship,
+                                     unlock_withdrawal_checkpoint(self.withdrawals, "synthetic withdrawal secret"))
+        damaged = self.withdrawals[:-1] + bytes([self.withdrawals[-1] ^ 1])
+        with self.assertRaises(ValueError):
+            unlock_withdrawal_checkpoint(damaged, "synthetic withdrawal secret")
