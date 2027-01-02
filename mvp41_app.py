@@ -7,7 +7,7 @@ from sqlite3 import IntegrityError
 import streamlit as st
 
 from implementation.memory_governance import MemoryGovernance
-from implementation.memory_store import MemoryStore
+from implementation.mvp41_encrypted_store import EncryptedMemoryStore
 from implementation.mvp41_dialogue import render_dialogue
 from implementation.relational_continuity import RelationalContinuity
 from implementation.relational_history import Relationship
@@ -19,10 +19,10 @@ from mvp41_synthetic_import import review_synthetic_import
 SYNTHETIC_RELATIONSHIP_ID = "mvp41-local-synthetic"
 
 
-def open_synthetic_store() -> MemoryStore:
+def open_synthetic_store(passphrase: str) -> EncryptedMemoryStore:
     directory = Path.home() / ".relational-ai-mvp41-synthetic"
     directory.mkdir(mode=0o700, exist_ok=True)
-    store = MemoryStore(directory / "history.sqlite3")
+    store = EncryptedMemoryStore(directory / "encrypted-history.sqlite3", passphrase)
     if store.get_relationship(SYNTHETIC_RELATIONSHIP_ID) is None:
         try:
             store.create_relationship(Relationship(relationship_id=SYNTHETIC_RELATIONSHIP_ID))
@@ -38,7 +38,7 @@ def main() -> None:
     if os.getenv("MVP41_LOCAL_SYNTHETIC") != "1" or st.get_option("server.address") != "127.0.0.1":
         st.error("Enable synthetic mode and bind the server to 127.0.0.1.")
         return
-    st.caption("Synthetic data only. Confirmed memory persists on this PC.")
+    st.caption("Synthetic data only. Memory text is encrypted on this PC.")
     state = st.session_state
     use_model = False
     if os.getenv("MVP41_ENABLE_LLM") == "1":
@@ -49,12 +49,18 @@ def main() -> None:
         state.mvp41_api_attempts = state.get("mvp41_api_attempts", 0) + 1
 
     if "mvp41_workspace" not in state:
+        with st.form("mvp41_unlock_storage", clear_on_submit=True):
+            passphrase = st.text_input("Storage passphrase", type="password")
+            unlock = st.form_submit_button("Unlock synthetic memory")
+        if not unlock:
+            return
         try:
-            state.mvp41_workspace = open_synthetic_store()
+            state.mvp41_workspace = open_synthetic_store(passphrase)
         except ERRORS:
             st.error("Synthetic history storage is unavailable.")
             return
         state.mvp41_turns = []
+        st.rerun()
 
     store = state.mvp41_workspace
     try:
@@ -86,7 +92,7 @@ def main() -> None:
     if controller is not None:
         with st.sidebar:
             try:
-                memory_panel(controller)
+                memory_panel(controller, allow_plaintext_export=False)
             except ERRORS:
                 st.error("History is unavailable.")
         session = controller.session
