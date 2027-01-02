@@ -6,6 +6,7 @@ from datetime import datetime, timedelta
 from hashlib import sha256
 import json
 import sqlite3
+from uuid import UUID, uuid4
 
 import streamlit as st
 
@@ -17,10 +18,11 @@ from implementation.relational_history import require_id, utc_now
 from mvp4_app import ERRORS
 
 LEGACY_BACKUP_PREFIX = b"MVP41-SYNTHETIC-WORKSPACE\x01"
-BACKUP_PREFIX = b"MVP41-SYNTHETIC-WORKSPACE\x02"
+DATED_BACKUP_PREFIX = b"MVP41-SYNTHETIC-WORKSPACE\x02"
+BACKUP_PREFIX = b"MVP41-SYNTHETIC-WORKSPACE\x03"
 
 
-WITHDRAWALS_PREFIX = b"MVP41-SYNTHETIC-WITHDRAWALS\x02"
+WITHDRAWALS_PREFIX = b"MVP41-SYNTHETIC-WITHDRAWALS\x03"
 VERSION_TABLE = "withdrawal_versions"
 BACKUP_VERSION_TABLE = "backup_version"
 
@@ -30,6 +32,7 @@ class WorkspaceBackup:
     image: bytes
     version: int | None
     created_at: datetime | None
+    backup_id: str | None
 
 
 @dataclass(frozen=True)
@@ -39,6 +42,7 @@ class WithdrawalCheckpoint:
     memory_ids: frozenset[str]
     version: int
     issued_at: datetime
+    backup_id: str
 
     def payload(self) -> bytes:
         return json.dumps({
@@ -47,6 +51,7 @@ class WithdrawalCheckpoint:
             "withdrawn_ids": sorted(self.memory_ids),
             "version": self.version,
             "issued_at": self.issued_at.isoformat(),
+            "backup_id": self.backup_id,
         }, sort_keys=True).encode("utf-8")
 
     def fingerprint(self) -> str:
@@ -83,17 +88,21 @@ def _withdrawal_ids(db: sqlite3.Connection, relationship_id: str) -> frozenset[s
 
 
 def create_withdrawal_checkpoint(store: EncryptedMemoryStore, relationship_id: str,
-                                 passphrase: str) -> bytes:
-    with store._transaction() as db:
+                                 passphrase: str, *, backup: WorkspaceBackup) -> bytes:
+    if backup.backup_id is None or backup.created_at is None:
+        raise ValueError("Create a backup with an ID before issuing withdrawals.")
+    with _read_backup(backup, relationship_id) as (source, relationship), store._transaction() as db:
         row = db.execute("SELECT created_at FROM relationships WHERE relationship_id=?",
                          (relationship_id,)).fetchone()
-        if row is None:
-            raise ValueError("Unknown workspace.")
+        if row is None or row["created_at"] != relationship["created_at"]:
+            raise ValueError("The backup belongs to a different workspace.")
         recorded = _recorded_version(db, (relationship_id, row["created_at"]))
         checkpoint = WithdrawalCheckpoint(
             relationship_id, row["created_at"], _withdrawal_ids(db, relationship_id),
-            (recorded["version"] if recorded is not None else 0) + 1, utc_now(),
+            (recorded["version"] if recorded is not None else 0) + 1, utc_now(), backup.backup_id,
         )
+        _check_checkpoint(source, relationship, checkpoint, backup)
+        _compare_version(source, checkpoint)
         encrypted = encrypt_transfer(WITHDRAWALS_PREFIX + checkpoint.payload(), passphrase)
         _save_version(db, checkpoint)
     return encrypted
@@ -121,7 +130,15 @@ def unlock_withdrawal_checkpoint(blob: bytes, passphrase: str) -> WithdrawalChec
     timestamp = datetime.fromisoformat(issued)
     if timestamp.utcoffset() != timedelta(0):
         raise ValueError("Withdrawal issue time must be in UTC.")
-    return WithdrawalCheckpoint(relationship_id, data["workspace_created_at"], frozenset(ids), version, timestamp)
+    backup_id = _parse_backup_id(data.get("backup_id"))
+    return WithdrawalCheckpoint(relationship_id, data["workspace_created_at"], frozenset(ids),
+                                version, timestamp, backup_id)
+
+
+def _parse_backup_id(value):
+    if not isinstance(value, str) or len(value) != 32 or UUID(hex=value).hex != value:
+        raise ValueError("Invalid backup ID.")
+    return value
 
 
 def _backup_metadata(db):
@@ -156,6 +173,8 @@ def _check_checkpoint(source, relationship, checkpoint, backup):
         raise ValueError("The withdrawal file belongs to a different workspace.")
     if backup.created_at is None:
         raise ValueError("The backup creation time is unknown.")
+    if backup.backup_id is None or checkpoint.backup_id != backup.backup_id:
+        raise ValueError("The withdrawal file targets a different backup ID.")
     if checkpoint.issued_at < backup.created_at:
         raise ValueError("The withdrawal file predates the backup.")
     if not _withdrawal_ids(source, relationship["relationship_id"]) <= checkpoint.memory_ids:
@@ -192,7 +211,8 @@ def create_workspace_backup(store: EncryptedMemoryStore, passphrase: str) -> byt
         previous = _backup_metadata(db)
         version = (previous[0] if previous is not None else 0) + 1
         created_at = utc_now()
-        header = json.dumps({"version": version, "created_at": created_at.isoformat()}).encode("utf-8")
+        header = json.dumps({"version": version, "created_at": created_at.isoformat(),
+                             "backup_id": uuid4().hex}).encode("utf-8")
         encrypted = encrypt_transfer(
             BACKUP_PREFIX + len(header).to_bytes(4, "big") + header + db.serialize(), passphrase,
         )
@@ -203,10 +223,12 @@ def create_workspace_backup(store: EncryptedMemoryStore, passphrase: str) -> byt
 def unlock_workspace_backup(blob: bytes, passphrase: str) -> WorkspaceBackup:
     payload = decrypt_transfer(blob, passphrase)
     if payload.startswith(LEGACY_BACKUP_PREFIX):
-        return WorkspaceBackup(payload[len(LEGACY_BACKUP_PREFIX):], None, None)
-    if not payload.startswith(BACKUP_PREFIX):
+        return WorkspaceBackup(payload[len(LEGACY_BACKUP_PREFIX):], None, None, None)
+    has_backup_id = payload.startswith(BACKUP_PREFIX)
+    if not has_backup_id and not payload.startswith(DATED_BACKUP_PREFIX):
         raise ValueError("Not a synthetic workspace backup.")
-    body = payload[len(BACKUP_PREFIX):]
+    prefix = BACKUP_PREFIX if has_backup_id else DATED_BACKUP_PREFIX
+    body = payload[len(prefix):]
     size = int.from_bytes(body[:4], "big")
     if not 1 <= size <= 1024 or len(body) <= 4 + size:
         raise ValueError("Invalid backup header.")
@@ -222,7 +244,8 @@ def unlock_workspace_backup(blob: bytes, passphrase: str) -> WorkspaceBackup:
     created_at = datetime.fromisoformat(timestamp)
     if created_at.utcoffset() != timedelta(0):
         raise ValueError("Backup creation time must be in UTC.")
-    return WorkspaceBackup(body[4 + size:], version, created_at)
+    backup_id = _parse_backup_id(header.get("backup_id")) if has_backup_id else None
+    return WorkspaceBackup(body[4 + size:], version, created_at, backup_id)
 
 
 @contextmanager
@@ -321,15 +344,23 @@ def render_workspace_backup(store: EncryptedMemoryStore, relationship_id: str) -
             st.download_button("Download encrypted workspace backup", backup, "synthetic-workspace.mvp41backup",
                                mime="application/octet-stream")
 
+        target_backup = st.file_uploader("Target backup for withdrawal export", type=["mvp41backup"],
+                                         key="mvp41_withdrawal_target")
         with st.form("mvp41_prepare_withdrawals", clear_on_submit=True):
+            target_secret = st.text_input("Target backup passphrase", type="password")
             secret = st.text_input("Withdrawal file passphrase", type="password")
             prepare_withdrawals = st.form_submit_button("Prepare encrypted withdrawal file")
         if prepare_withdrawals:
             state.pop("mvp41_withdrawal_download", None)
             try:
-                state.mvp41_withdrawal_download = create_withdrawal_checkpoint(store, relationship_id, secret)
+                if target_backup is None:
+                    raise ValueError("Select a target backup.")
+                target = unlock_workspace_backup(target_backup.getvalue(), target_secret)
+                state.mvp41_withdrawal_download = create_withdrawal_checkpoint(
+                    store, relationship_id, secret, backup=target,
+                )
             except ERRORS:
-                st.error("Could not prepare the withdrawal file.")
+                st.error("Could not prepare the withdrawal file. Check the target backup, its workspace and passphrases.")
         if "mvp41_withdrawal_download" in state:
             st.download_button("Download encrypted withdrawal file", state.mvp41_withdrawal_download,
                                "synthetic-withdrawals.mvp41withdrawals", mime="application/octet-stream")
@@ -366,8 +397,11 @@ def render_workspace_backup(store: EncryptedMemoryStore, relationship_id: str) -
             if image.created_at is None:
                 st.warning("Backup version and creation time are unknown. Create a new backup to restore.")
                 return
+            if image.backup_id is None:
+                st.warning("Backup ID is missing. Create a new backup to restore.")
+                return
             version, created_at = image.version, image.created_at
-            st.caption(f"Backup version {version} · created {created_at.isoformat()}")
+            st.caption(f"Backup version {version} · created {created_at.isoformat()} · ID {image.backup_id}")
             st.caption("Latest version cannot be verified across offline devices. "
                        "Select the newest withdrawal file from the source, even if it has zero IDs.")
             withdrawal_file = st.file_uploader("Encrypted withdrawal file", type=["mvp41withdrawals"],
@@ -391,8 +425,11 @@ def render_workspace_backup(store: EncryptedMemoryStore, relationship_id: str) -
                         same_workspace = (checkpoint.relationship_id == relationship_id
                                           and checkpoint.workspace_created_at == same_lineage)
                         new_enough = checkpoint.issued_at >= created_at
-                        state.mvp41_checkpoint_comparison = (blob, withdrawal_blob, checkpoint, same_workspace, new_enough)
-                        if same_workspace and new_enough:
+                        same_backup = checkpoint.backup_id == image.backup_id
+                        state.mvp41_checkpoint_comparison = (
+                            blob, withdrawal_blob, checkpoint, same_workspace, new_enough, same_backup,
+                        )
+                        if same_workspace and new_enough and same_backup:
                             try:
                                 apply_backup_withdrawals(image, store, relationship_id, checkpoint)
                             except ERRORS:
@@ -401,17 +438,21 @@ def render_workspace_backup(store: EncryptedMemoryStore, relationship_id: str) -
                                 state.mvp41_applied_checkpoint = (blob, withdrawal_blob, checkpoint)
             comparison = state.get("mvp41_checkpoint_comparison")
             if comparison is not None and comparison[:2] == (blob, withdrawal_blob):
-                _, _, checkpoint, same_workspace, new_enough = comparison
+                _, _, checkpoint, same_workspace, new_enough, same_backup = comparison
                 st.table([
-                    {"File": "Backup", "Version": version, "UTC": created_at.isoformat()},
-                    {"File": "Withdrawals", "Version": checkpoint.version, "UTC": checkpoint.issued_at.isoformat()},
+                    {"File": "Backup", "Version": version, "UTC": created_at.isoformat(),
+                     "Backup ID": image.backup_id},
+                    {"File": "Withdrawals", "Version": checkpoint.version, "UTC": checkpoint.issued_at.isoformat(),
+                     "Backup ID": checkpoint.backup_id},
                 ])
                 if not same_workspace:
                     st.error("Different workspace: restore blocked.")
                 if not new_enough:
                     st.error("The withdrawal file predates the backup: restore blocked.")
-                if same_workspace and new_enough:
-                    st.caption("Same workspace. Withdrawal issue time is at or after backup creation.")
+                if not same_backup:
+                    st.error("Different backup ID: restore blocked.")
+                if same_workspace and new_enough and same_backup:
+                    st.caption("Same workspace. Backup IDs match and withdrawal issue time is at or after backup creation.")
             applied = state.get("mvp41_applied_checkpoint")
             if applied is not None:
                 checkpoint = applied[2]
