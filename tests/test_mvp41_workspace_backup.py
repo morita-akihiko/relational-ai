@@ -42,6 +42,9 @@ class SyntheticWorkspaceBackupTest(unittest.TestCase):
     def test_screen_requires_authentication_and_review_before_restore(self):
         settings = {"MVP41_LOCAL_SYNTHETIC": "1", "MVP41_ENABLE_LLM": "0"}
         uploads = {"mvp41_backup_upload": self.backup}
+        later_backup = create_workspace_backup(self.source, "synthetic backup secret")
+        foreign = self.open_store("foreign-ui.sqlite3")
+        foreign_file = create_withdrawal_checkpoint(foreign, self.relationship, "synthetic withdrawal secret")
         with (patch.dict(os.environ, settings),
               patch("pathlib.Path.home", return_value=self.home),
               patch("streamlit.get_option", return_value="127.0.0.1"),
@@ -61,6 +64,29 @@ class SyntheticWorkspaceBackupTest(unittest.TestCase):
             inspect("synthetic backup secret")
             self.assertEqual(store.list_memory(self.relationship), [])
             self.assertTrue(next(b for b in app.button if b.label == "Restore reviewed backup").disabled)
+            uploads["mvp41_backup_upload"] = later_backup
+            uploads["mvp41_withdrawal_upload"] = self.withdrawals
+            app.run()
+            inspect("synthetic backup secret")
+
+            def verify_withdrawals():
+                next(w for w in app.text_input if w.label == "Withdrawal passphrase for restore").set_value(
+                    "synthetic withdrawal secret")
+                next(b for b in app.button if b.label == "Verify and apply withdrawal file").click().run()
+
+            verify_withdrawals()
+            self.assertTrue(any("predates the backup" in e.value for e in app.error))
+            self.assertTrue(next(b for b in app.button if b.label == "Restore reviewed backup").disabled)
+            uploads["mvp41_withdrawal_upload"] = foreign_file
+            app.run()
+            verify_withdrawals()
+            self.assertTrue(any("Different workspace" in e.value for e in app.error))
+            self.assertTrue(next(b for b in app.button if b.label == "Restore reviewed backup").disabled)
+            self.assertEqual(store.list_memory(self.relationship), [])
+
+            uploads["mvp41_backup_upload"] = self.backup
+            app.run()
+            inspect("synthetic backup secret")
             uploads["mvp41_withdrawal_upload"] = self.withdrawals
             app.run()
             next(w for w in app.text_input if w.label == "Withdrawal passphrase for restore").set_value(
@@ -72,6 +98,7 @@ class SyntheticWorkspaceBackupTest(unittest.TestCase):
                 "synthetic withdrawal secret")
             next(b for b in app.button if b.label == "Verify and apply withdrawal file").click().run()
             next(b for b in app.button if b.label == "Restore reviewed backup").click().run()
+            self.assertTrue(any("Same workspace." in c.value for c in app.caption))
             self.assertFalse(app.exception)
             self.assertTrue(any("Latest version cannot be verified" in c.value for c in app.caption))
             self.assertEqual({r.proposal for r in store.list_memory(self.relationship)},
@@ -171,3 +198,36 @@ class SyntheticWorkspaceBackupTest(unittest.TestCase):
         apply_backup_withdrawals(image, reopened, self.relationship, latest)
         restore_workspace_backup(image, reopened, self.relationship, checkpoint=latest)
         self.assertNotIn(self.deleted, [record.proposal for record in reopened.list_memory(self.relationship)])
+
+
+    def test_backup_number_increments_and_timestamp_rejects_older_checkpoint(self):
+        first = unlock_workspace_backup(self.backup, "synthetic backup secret")
+        reopened = EncryptedMemoryStore(self.source.path, "synthetic storage secret")
+        latest = unlock_workspace_backup(create_workspace_backup(reopened, "synthetic backup secret"),
+                                         "synthetic backup secret")
+        self.assertEqual((first.version, latest.version), (1, 2))
+        self.assertLess(first.created_at, latest.created_at)
+        checkpoint = unlock_withdrawal_checkpoint(self.withdrawals, "synthetic withdrawal secret")
+        target = self.open_store("dated-destination.sqlite3")
+        before = target.path.read_bytes()
+        with self.assertRaisesRegex(ValueError, "predates"):
+            apply_backup_withdrawals(latest, target, self.relationship, checkpoint)
+        self.assertEqual(target.path.read_bytes(), before)
+
+    def test_previous_backup_without_creation_time_cannot_restore(self):
+        from implementation.mvp41_transfer_encryption import encrypt_transfer
+        from mvp41_workspace_backup import LEGACY_BACKUP_PREFIX
+
+        versioned = unlock_workspace_backup(self.backup, "synthetic backup secret")
+        legacy = unlock_workspace_backup(
+            encrypt_transfer(LEGACY_BACKUP_PREFIX + versioned.image, "synthetic backup secret"),
+            "synthetic backup secret",
+        )
+        self.assertIsNone(legacy.created_at)
+        target = self.open_store("legacy-dated-destination.sqlite3")
+        with self.assertRaisesRegex(ValueError, "creation time is unknown"):
+            apply_backup_withdrawals(
+                legacy, target, self.relationship,
+                unlock_withdrawal_checkpoint(self.withdrawals, "synthetic withdrawal secret"),
+            )
+        self.assertEqual(target.list_memory(self.relationship), [])
