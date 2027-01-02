@@ -330,3 +330,23 @@ a selected withdrawal file is the latest one available.
 149 tests passed using synthetic data, including backup version persistence
 across reopening, the timestamp and workspace mismatch screens, and rejection
 of a legacy backup missing creation time.
+
+## Bind withdrawals to one backup
+
+New backups carry an authenticated random backup ID. To issue a withdrawal
+file, select the intended backup under **Target backup for withdrawal export**,
+enter its backup passphrase and the new withdrawal-file passphrase, and prepare
+the file. The source app verifies the selected backup belongs to its workspace
+and places that backup's ID in the authenticated withdrawal file.
+
+At restore, the comparison table displays both backup IDs as well as versions
+and UTC times. A different ID blocks applying or restoring, even when both
+backups came from the same workspace and the withdrawal file was issued later
+than either backup. To issue later withdrawals for an older backup, select
+that same backup again on the source. Workspace, issue time and recorded
+withdrawal-version checks still apply. Re-export older file formats that lack
+backup IDs.
+
+150 tests passed using fictional data, including a later withdrawal file
+that is accepted for its original backup, rejected for a second backup from
+the same workspace, and suppresses a deleted memory when restoring.
