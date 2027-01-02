@@ -4,9 +4,11 @@ from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from hashlib import sha256
+from io import BytesIO
 import json
 import sqlite3
 from uuid import UUID, uuid4
+from zipfile import ZipFile
 
 import streamlit as st
 
@@ -20,6 +22,8 @@ from mvp4_app import ERRORS
 LEGACY_BACKUP_PREFIX = b"MVP41-SYNTHETIC-WORKSPACE\x01"
 DATED_BACKUP_PREFIX = b"MVP41-SYNTHETIC-WORKSPACE\x02"
 BACKUP_PREFIX = b"MVP41-SYNTHETIC-WORKSPACE\x03"
+BACKUP_FILENAME = "synthetic-workspace.mvp41backup"
+WITHDRAWALS_FILENAME = "synthetic-withdrawals.mvp41withdrawals"
 
 
 WITHDRAWALS_PREFIX = b"MVP41-SYNTHETIC-WITHDRAWALS\x03"
@@ -91,7 +95,12 @@ def create_withdrawal_checkpoint(store: EncryptedMemoryStore, relationship_id: s
                                  passphrase: str, *, backup: WorkspaceBackup) -> bytes:
     if backup.backup_id is None or backup.created_at is None:
         raise ValueError("Create a backup with an ID before issuing withdrawals.")
-    with _read_backup(backup, relationship_id) as (source, relationship), store._transaction() as db:
+    with store._transaction() as db:
+        return _issue_withdrawal_checkpoint(db, relationship_id, passphrase, backup)
+
+
+def _issue_withdrawal_checkpoint(db, relationship_id, passphrase, backup):
+    with _read_backup(backup, relationship_id) as (source, relationship):
         row = db.execute("SELECT created_at FROM relationships WHERE relationship_id=?",
                          (relationship_id,)).fetchone()
         if row is None or row["created_at"] != relationship["created_at"]:
@@ -206,18 +215,36 @@ def apply_backup_withdrawals(image: WorkspaceBackup, store: EncryptedMemoryStore
         _save_version(target, checkpoint)
 
 
+def _prepare_workspace_backup(db, passphrase: str) -> tuple[bytes, WorkspaceBackup]:
+    previous = _backup_metadata(db)
+    version = (previous[0] if previous is not None else 0) + 1
+    backup = WorkspaceBackup(db.serialize(), version, utc_now(), uuid4().hex)
+    header = json.dumps({"version": version, "created_at": backup.created_at.isoformat(),
+                         "backup_id": backup.backup_id}).encode("utf-8")
+    encrypted = encrypt_transfer(
+        BACKUP_PREFIX + len(header).to_bytes(4, "big") + header + backup.image, passphrase,
+    )
+    _save_backup_metadata(db, version, backup.created_at)
+    return encrypted, backup
+
+
 def create_workspace_backup(store: EncryptedMemoryStore, passphrase: str) -> bytes:
     with store._transaction() as db:
-        previous = _backup_metadata(db)
-        version = (previous[0] if previous is not None else 0) + 1
-        created_at = utc_now()
-        header = json.dumps({"version": version, "created_at": created_at.isoformat(),
-                             "backup_id": uuid4().hex}).encode("utf-8")
-        encrypted = encrypt_transfer(
-            BACKUP_PREFIX + len(header).to_bytes(4, "big") + header + db.serialize(), passphrase,
-        )
-        _save_backup_metadata(db, version, created_at)
+        encrypted, _ = _prepare_workspace_backup(db, passphrase)
     return encrypted
+
+
+def create_workspace_backup_bundle(store: EncryptedMemoryStore, relationship_id: str,
+                                   backup_passphrase: str, withdrawal_passphrase: str) -> bytes:
+    """Package two independently encrypted files from the same transaction."""
+    output = BytesIO()
+    with store._transaction() as db:
+        encrypted_backup, backup = _prepare_workspace_backup(db, backup_passphrase)
+        withdrawals = _issue_withdrawal_checkpoint(db, relationship_id, withdrawal_passphrase, backup)
+        with ZipFile(output, "w") as archive:
+            archive.writestr(BACKUP_FILENAME, encrypted_backup)
+            archive.writestr(WITHDRAWALS_FILENAME, withdrawals)
+    return output.getvalue()
 
 
 def unlock_workspace_backup(blob: bytes, passphrase: str) -> WorkspaceBackup:
@@ -332,17 +359,20 @@ def render_workspace_backup(store: EncryptedMemoryStore, relationship_id: str) -
     with st.expander("Back up and restore synthetic workspace"):
         with st.form("mvp41_prepare_backup", clear_on_submit=True):
             password = st.text_input("Backup passphrase", type="password")
-            prepare = st.form_submit_button("Prepare encrypted workspace backup")
+            withdrawal_password = st.text_input("Initial withdrawal file passphrase", type="password")
+            prepare = st.form_submit_button("Prepare backup and initial withdrawal file")
         if prepare:
-            state.pop("mvp41_workspace_backup", None)
+            state.pop("mvp41_workspace_backup_bundle", None)
             try:
-                state.mvp41_workspace_backup = create_workspace_backup(store, password)
+                state.mvp41_workspace_backup_bundle = create_workspace_backup_bundle(
+                    store, relationship_id, password, withdrawal_password,
+                )
             except ERRORS:
-                st.error("Could not prepare the backup. Check the passphrase and backup size.")
-        backup = state.get("mvp41_workspace_backup")
-        if backup is not None:
-            st.download_button("Download encrypted workspace backup", backup, "synthetic-workspace.mvp41backup",
-                               mime="application/octet-stream")
+                st.error("Could not prepare the encrypted pair. Check the passphrases and backup size.")
+        bundle = state.get("mvp41_workspace_backup_bundle")
+        if bundle is not None:
+            st.download_button("Download backup and withdrawal ZIP", bundle,
+                               "synthetic-workspace-pair.zip", mime="application/zip")
 
         target_backup = st.file_uploader("Target backup for withdrawal export", type=["mvp41backup"],
                                          key="mvp41_withdrawal_target")
@@ -363,7 +393,7 @@ def render_workspace_backup(store: EncryptedMemoryStore, relationship_id: str) -
                 st.error("Could not prepare the withdrawal file. Check the target backup, its workspace and passphrases.")
         if "mvp41_withdrawal_download" in state:
             st.download_button("Download encrypted withdrawal file", state.mvp41_withdrawal_download,
-                               "synthetic-withdrawals.mvp41withdrawals", mime="application/octet-stream")
+                               WITHDRAWALS_FILENAME, mime="application/octet-stream")
 
         upload = st.file_uploader("Encrypted workspace backup", type=["mvp41backup"], key="mvp41_backup_upload")
         if upload is None:
