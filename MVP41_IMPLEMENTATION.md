@@ -310,3 +310,23 @@ unknown. Timestamps are informative and do not override version ordering.
 147 tests passed with synthetic data, including rejection of an older version
 after reopening the destination, rejection of a conflicting same-version
 file, and non-restoration of a deleted memory from an older backup.
+
+## Dated and versioned workspace backups
+
+Each backup now carries an authenticated UTC creation time and a per-workspace
+version number. The restore view shows the backup and withdrawal version
+numbers and timestamps together and reports whether they name the same
+workspace and whether the withdrawal file was issued at or after backup
+creation. The version sequences are separate counters. Their numbers are
+displayed for identification, while timestamp ordering is used across file
+types. Both conditions are checked again when applying and restoring.
+
+Create the backup first, then issue its withdrawal file from the same source.
+A legacy backup with no authenticated creation time can be inspected, but
+restore stops because ordering cannot be verified. Re-export both files from
+the source when available. Offline timestamp comparison cannot establish that
+a selected withdrawal file is the latest one available.
+
+149 tests passed using synthetic data, including backup version persistence
+across reopening, the timestamp and workspace mismatch screens, and rejection
+of a legacy backup missing creation time.
