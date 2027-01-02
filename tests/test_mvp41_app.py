@@ -13,7 +13,11 @@ class InteractiveContinuityAppTest(unittest.TestCase):
         self.enterContext(patch("pathlib.Path.home", return_value=self.synthetic_home))
 
     def open_app(self):
-        return AppTest.from_file("mvp41_app.py").run()
+        app = AppTest.from_file("mvp41_app.py").run()
+        if not app.error:
+            next(w for w in app.text_input if w.label == "Storage passphrase").set_value("synthetic-storage-secret")
+            next(b for b in app.button if b.label == "Unlock synthetic memory").click().run()
+        return app
 
     def test_startup_requires_explicit_synthetic_loopback(self):
         with patch.dict(os.environ, {"MVP41_LOCAL_SYNTHETIC": "1"}):
@@ -81,6 +85,13 @@ class InteractiveContinuityAppTest(unittest.TestCase):
                 next(c for c in first.checkbox if c.label.startswith("I confirm this exact")).check()
                 next(b for b in first.button if b.label == "Confirm and save memory").click().run()
                 self.assertEqual(len(first.session_state.mvp41_controller.governance.review()), 1)
+
+                locked = AppTest.from_file("mvp41_app.py").run()
+                next(w for w in locked.text_input if w.label == "Storage passphrase").set_value("wrong secret")
+                next(b for b in locked.button if b.label == "Unlock synthetic memory").click().run()
+                self.assertTrue(locked.error)
+                self.assertNotIn("mvp41_workspace", locked.session_state)
+                self.assertFalse(locked.chat_input)
 
                 reopened = self.open_app()
                 self.assertEqual(reopened.session_state.mvp41_turns, [])
