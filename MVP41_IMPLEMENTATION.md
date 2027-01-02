@@ -103,3 +103,25 @@ verify that the text is fictional. Use only invented data.
 The full suite passed 132 tests. The file workflow test supplies a synthetic
 file through the upload widget boundary, checks edited content, project and
 expiry, and verifies response behavior both inside and outside the project.
+
+## Transfer approved synthetic memory between local environments
+
+In **Transfer approved synthetic memory**, download the current JSON from the
+source. On the destination, load it under **Synthetic memory transfer**.
+Review each candidate's content, source reference and revision, category,
+scope, and UTC expiry. **Approve transferred memory** creates a fresh local
+confirmation while preserving the memory ID, source reference, scope and expiry.
+Expired candidates cannot be approved. The transfer JSON is plaintext and is
+for synthetic data. No dialogue transcript or API credentials are included.
+
+Current exports include only active unexpired memory and content-free IDs for
+withdrawn or deleted items. In the destination, **Apply transferred withdrawals**
+records those IDs, withdraws any existing active matching copies, and prevents
+older exports from recreating those IDs, including after restart. This action
+does not erase previously retained destination history. Ordinary deletion
+remains available in memory management. Offline stores learn about later
+withdrawals only after the new withdrawal IDs are applied.
+
+135 tests passed, including cross-store review and approval, provenance and
+expiry preservation, and replay after withdrawal in both fresh and existing
+destinations.
