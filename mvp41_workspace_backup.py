@@ -2,6 +2,8 @@
 
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
+from datetime import datetime, timedelta
+from hashlib import sha256
 import json
 import sqlite3
 
@@ -11,13 +13,14 @@ from implementation.memory_store import STORAGE_SCHEMA_VERSION
 from implementation.mvp41_encrypted_store import EncryptedMemoryStore
 from implementation.mvp41_legacy_migration import TABLES
 from implementation.mvp41_transfer_encryption import decrypt_transfer, encrypt_transfer
-from implementation.relational_history import require_id
+from implementation.relational_history import require_id, utc_now
 from mvp4_app import ERRORS
 
 BACKUP_PREFIX = b"MVP41-SYNTHETIC-WORKSPACE\x01"
 
 
-WITHDRAWALS_PREFIX = b"MVP41-SYNTHETIC-WITHDRAWALS\x01"
+WITHDRAWALS_PREFIX = b"MVP41-SYNTHETIC-WITHDRAWALS\x02"
+VERSION_TABLE = "withdrawal_versions"
 
 
 @dataclass(frozen=True)
@@ -25,6 +28,41 @@ class WithdrawalCheckpoint:
     relationship_id: str
     workspace_created_at: str
     memory_ids: frozenset[str]
+    version: int
+    issued_at: datetime
+
+    def payload(self) -> bytes:
+        return json.dumps({
+            "relationship_id": self.relationship_id,
+            "workspace_created_at": self.workspace_created_at,
+            "withdrawn_ids": sorted(self.memory_ids),
+            "version": self.version,
+            "issued_at": self.issued_at.isoformat(),
+        }, sort_keys=True).encode("utf-8")
+
+    def fingerprint(self) -> str:
+        return sha256(self.payload()).hexdigest()
+
+
+def _recorded_version(db, lineage):
+    if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+                  (VERSION_TABLE,)).fetchone() is None:
+        return None
+    return db.execute(
+        "SELECT version, fingerprint FROM withdrawal_versions "
+        "WHERE relationship_id=? AND workspace_created_at=?", lineage,
+    ).fetchone()
+
+
+def _save_version(db, checkpoint):
+    db.execute(
+        "CREATE TABLE IF NOT EXISTS withdrawal_versions ("
+        "relationship_id TEXT NOT NULL, workspace_created_at TEXT NOT NULL, version INTEGER NOT NULL, "
+        "fingerprint TEXT NOT NULL, PRIMARY KEY (relationship_id, workspace_created_at))"
+    )
+    db.execute("INSERT OR REPLACE INTO withdrawal_versions VALUES (?, ?, ?, ?)",
+               (checkpoint.relationship_id, checkpoint.workspace_created_at,
+                checkpoint.version, checkpoint.fingerprint()))
 
 
 def _withdrawal_ids(db: sqlite3.Connection, relationship_id: str) -> frozenset[str]:
@@ -42,12 +80,14 @@ def create_withdrawal_checkpoint(store: EncryptedMemoryStore, relationship_id: s
                          (relationship_id,)).fetchone()
         if row is None:
             raise ValueError("Unknown workspace.")
-        payload = {
-            "relationship_id": relationship_id,
-            "workspace_created_at": row["created_at"],
-            "withdrawn_ids": sorted(_withdrawal_ids(db, relationship_id)),
-        }
-    return encrypt_transfer(WITHDRAWALS_PREFIX + json.dumps(payload).encode("utf-8"), passphrase)
+        recorded = _recorded_version(db, (relationship_id, row["created_at"]))
+        checkpoint = WithdrawalCheckpoint(
+            relationship_id, row["created_at"], _withdrawal_ids(db, relationship_id),
+            (recorded["version"] if recorded is not None else 0) + 1, utc_now(),
+        )
+        encrypted = encrypt_transfer(WITHDRAWALS_PREFIX + checkpoint.payload(), passphrase)
+        _save_version(db, checkpoint)
+    return encrypted
 
 
 def unlock_withdrawal_checkpoint(blob: bytes, passphrase: str) -> WithdrawalCheckpoint:
@@ -66,7 +106,13 @@ def unlock_withdrawal_checkpoint(blob: bytes, passphrase: str) -> WithdrawalChec
         raise ValueError("Invalid withdrawal IDs.")
     for memory_id in ids:
         require_id(memory_id)
-    return WithdrawalCheckpoint(relationship_id, data["workspace_created_at"], frozenset(ids))
+    version, issued = data.get("version"), data.get("issued_at")
+    if type(version) is not int or not 1 <= version < 2**63 or not isinstance(issued, str):
+        raise ValueError("Invalid withdrawal version or issue time.")
+    timestamp = datetime.fromisoformat(issued)
+    if timestamp.utcoffset() != timedelta(0):
+        raise ValueError("Withdrawal issue time must be in UTC.")
+    return WithdrawalCheckpoint(relationship_id, data["workspace_created_at"], frozenset(ids), version, timestamp)
 
 
 def _check_checkpoint(source, relationship, checkpoint):
@@ -76,11 +122,29 @@ def _check_checkpoint(source, relationship, checkpoint):
         raise ValueError("A matching withdrawal checkpoint is required.")
 
 
+
+def _compare_version(db, checkpoint):
+    lineage = (checkpoint.relationship_id, checkpoint.workspace_created_at)
+    recorded = _recorded_version(db, lineage)
+    if recorded is not None and (
+        checkpoint.version < recorded["version"]
+        or (checkpoint.version == recorded["version"] and checkpoint.fingerprint() != recorded["fingerprint"])
+    ):
+        raise ValueError("Older or conflicting withdrawal version.")
+    return recorded
+
 def apply_backup_withdrawals(image: bytes, store: EncryptedMemoryStore, relationship_id: str,
                              checkpoint: WithdrawalCheckpoint) -> None:
-    with _read_backup(image, relationship_id) as (source, relationship):
+    with _read_backup(image, relationship_id) as (source, relationship), store._transaction() as target:
         _check_checkpoint(source, relationship, checkpoint)
-    store.apply_transferred_withdrawals(relationship_id, tuple(sorted(checkpoint.memory_ids)), require_empty=True)
+        _compare_version(source, checkpoint)
+        _compare_version(target, checkpoint)
+        if any(target.execute(f"SELECT 1 FROM {table} LIMIT 1").fetchone()
+               for table in ("memory_records", "relational_events", "memory_uses")):
+            raise ValueError("Restore requires a destination without existing history.")
+        target.executemany("INSERT OR IGNORE INTO memory_tombstones VALUES (?, ?)",
+                           [(relationship_id, memory_id) for memory_id in sorted(checkpoint.memory_ids)])
+        _save_version(target, checkpoint)
 
 
 def create_workspace_backup(store: EncryptedMemoryStore, passphrase: str) -> bytes:
@@ -106,7 +170,7 @@ def _read_backup(image: bytes, relationship_id: str):
         expected = {"relationships", *TABLES}
         tables = {row[0] for row in source.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         if (source.execute("PRAGMA user_version").fetchone()[0] != STORAGE_SCHEMA_VERSION
-                or tables not in (expected, expected | {"legacy_migration"})):
+                or tables - {"legacy_migration", VERSION_TABLE} != expected):
             raise ValueError("Unsupported backup schema.")
         relationships = source.execute("SELECT * FROM relationships").fetchall()
         if len(relationships) != 1 or relationships[0]["relationship_id"] != relationship_id:
@@ -128,6 +192,10 @@ def restore_workspace_backup(image: bytes, store: EncryptedMemoryStore, relation
     """Restore into an empty destination while preserving local withdrawal markers."""
     with _read_backup(image, relationship_id) as (source, relationship), store._transaction() as target:
         _check_checkpoint(source, relationship, checkpoint)
+        _compare_version(source, checkpoint)
+        recorded = _compare_version(target, checkpoint)
+        if recorded is None or recorded["version"] != checkpoint.version:
+            raise ValueError("Apply the withdrawal checkpoint before restoring.")
         if any(target.execute(f"SELECT 1 FROM {table} LIMIT 1").fetchone()
                for table in ("memory_records", "relational_events", "memory_uses")):
             raise ValueError("Restore requires a destination without existing history.")
@@ -223,7 +291,8 @@ def render_workspace_backup(store: EncryptedMemoryStore, relationship_id: str) -
         if preview is not None:
             _, image, counts = preview
             st.table([{"Data": table, "Records": count} for table, count in counts.items()])
-            st.caption("Select the latest separate withdrawal file from the backup source, even if it has zero IDs.")
+            st.caption("Latest version cannot be verified across offline devices. "
+                       "Select the newest withdrawal file from the source, even if it has zero IDs.")
             withdrawal_file = st.file_uploader("Encrypted withdrawal file", type=["mvp41withdrawals"],
                                                key="mvp41_withdrawal_upload")
             withdrawal_blob = withdrawal_file.getvalue() if withdrawal_file is not None else None
@@ -240,11 +309,14 @@ def render_workspace_backup(store: EncryptedMemoryStore, relationship_id: str) -
                         checkpoint = unlock_withdrawal_checkpoint(withdrawal_blob, secret)
                         apply_backup_withdrawals(image, store, relationship_id, checkpoint)
                     except ERRORS:
-                        st.error("Could not verify or apply this withdrawal file.")
+                        st.error("Could not apply this withdrawal file. It may be invalid, older than the recorded version, or conflicting.")
                     else:
                         state.mvp41_applied_checkpoint = (blob, withdrawal_blob, checkpoint)
-                        st.success(f"Applied {len(checkpoint.memory_ids)} withdrawal or deletion IDs.")
             applied = state.get("mvp41_applied_checkpoint")
+            if applied is not None:
+                checkpoint = applied[2]
+                st.success(f"Applied withdrawal version {checkpoint.version}, issued "
+                           f"{checkpoint.issued_at.isoformat()} · {len(checkpoint.memory_ids)} IDs.")
             if st.button("Restore reviewed backup", disabled=applied is None) and applied is not None:
                 try:
                     restore_workspace_backup(image, store, relationship_id, checkpoint=applied[2])
